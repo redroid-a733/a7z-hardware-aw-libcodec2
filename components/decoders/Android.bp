@@ -1,0 +1,18 @@
+subdirs = [
+    "avc",
+    "avc_secure",
+    //"divx",
+    "h263",
+    "s263",
+    "hevc",
+    "hevc_secure",
+    "mjpeg",
+    "mpeg1",
+    "mpeg2",
+    "mpeg4",
+    //"vc1",
+    //"vp8",
+    //"vp9hwal",
+    "xvid",
+    "gav1",
+]

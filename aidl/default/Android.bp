@@ -1,0 +1,38 @@
+cc_binary {
+    name: "vendor.hardware.drmheapallocator-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["vendor.hardware.drmheapallocator-service.rc"],
+    vintf_fragments: ["vendor.hardware.drmheapallocator-service.xml"],
+
+    srcs: [
+        "DrmHeapAllocator.cpp",
+        "service.cpp",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+
+    shared_libs: [
+        "libbase",
+        "liblog",
+        "libhardware",
+        "libbinder_ndk",
+        "libbinder",
+        "libMemAdapter",
+        "libutils",
+        "libcutils",
+        "vendor.hardware.drmheapallocator-V1-ndk",
+        "libstagefright_foundation",
+    ],
+    static_libs: [
+        "libaidlcommonsupport",
+    ],
+
+    header_libs: [
+        "libcedarc_headers",
+    ],
+
+}

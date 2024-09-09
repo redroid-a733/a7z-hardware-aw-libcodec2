@@ -1,0 +1,31 @@
+aidl_interface {
+    name: "vendor.hardware.drmheapallocator",
+    vendor_available: true,
+    srcs: ["vendor/hardware/drmheapallocator/*.aidl"],
+    imports: [
+        "android.hardware.common-V2",
+    ],
+    stability: "vintf",
+    owner: "bill",
+    backend: {
+        cpp: {
+            enabled: false,
+        },
+        java: {
+            enabled: false,
+        },
+        //ndk: {
+        //    vndk: {
+        //        enabled: true,
+        //    },
+        //    min_sdk_version: "current",
+        //},
+    },
+    versions_with_info: [
+        {
+            version: "1",
+            imports: ["android.hardware.common-V2"],
+        },
+    ],
+
+}

@@ -1,0 +1,7 @@
+subdirs = [
+    "components",
+    "config",
+    "services",
+    "vndk",
+    "plugins"
+]
