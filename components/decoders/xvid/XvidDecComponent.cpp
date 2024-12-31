@@ -73,8 +73,8 @@ class XvidDecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         DefineParam(mParaHelper->mSize, C2_PARAMKEY_PICTURE_SIZE)
         .withDefault(new C2StreamPictureSizeInfo::output(0u, 320, 240))
         .withFields({
-          C2F(mParaHelper->mSize, width).inRange(128, 1920, 16),
-          C2F(mParaHelper->mSize, height).inRange(96, 1088, 16),
+          C2F(mParaHelper->mSize, width).inRange(128, 1920, 2),
+          C2F(mParaHelper->mSize, height).inRange(96, 1088, 2),
           })
         .withSetter(SizeSetter)
         .build());
@@ -181,7 +181,7 @@ XvidDecComponent::XvidDecComponent(const char *name, c2_node_id_t id,
     : HwC2Component(
           std::make_shared<HwC2Interface<IntfImpl>>(name, id, intfImpl)),
       mIntf(intfImpl) {
-  mCodec = std::make_unique<VdecComponent>(name, mIntf->mParaHelper);
+  mCodec = std::make_unique<VdecComponent>(name, id, mIntf->mParaHelper);
   mCodec->setWorkHandlerCb(
       std::bind(&XvidDecComponent::handleWorkCb2, this, std::placeholders::_1));
   mCodec->setIntf(mIntf);
@@ -203,6 +203,7 @@ c2_status_t XvidDecComponent::onFlush_sm() { return mCodec->onFlush_sm(); }
 
 void XvidDecComponent::process(const std::unique_ptr<C2Work> &work,
                                const std::shared_ptr<C2BlockPool> &pool) {
+  mCodec->setRuningComp(shared_from_this());
   mCodec->process(work, pool);
 }
 

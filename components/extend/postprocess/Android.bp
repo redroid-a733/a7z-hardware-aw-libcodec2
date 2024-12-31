@@ -1,0 +1,97 @@
+// Copyright (C) 2008 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+soong_config_module_type {
+    name: "c2aisr_cc_defaults",
+    module_type: "cc_defaults",
+    config_namespace: "npu",
+    variables: [
+        "c2_support_aisr",
+    ],
+    properties: [
+        "srcs",
+        "shared_libs",
+    ],
+}
+
+soong_config_string_variable {
+    name: "c2_support_aisr",
+    values: [
+        "true",
+        "false",
+    ],
+}
+
+c2aisr_cc_defaults {
+    name: "c2_sr_lib_defaults",
+    soong_config_variables: {
+        c2_support_aisr: {
+            true: {
+                shared_libs: ["libaisr"],
+            },
+            false: {
+            },
+            conditions_default: {
+            },
+        },
+    },
+}
+
+c2aisr_cc_defaults {
+    name: "c2_sr_cc_defaults",
+    soong_config_variables: {
+        c2_support_aisr: {
+            true: {
+                srcs: [
+                    "postprocess-sr.cpp",
+                    "AwsrWrapper.cpp",
+                    "G2dWrapper.cpp",
+                ],
+            },
+            false: {
+            },
+            conditions_default: {
+            },
+        },
+    },
+}
+
+cc_library_shared {
+    name: "libcodec2_hw_extend",
+    proprietary: true,
+    defaults: [
+        "libcodec2-impl-defaults",
+        "codec2_defaults",
+        "c2_sr_cc_defaults",
+        "c2_sr_lib_defaults",
+    ],
+    srcs: [
+        "postprocess.cpp",
+    ],
+
+    local_include_dirs: [
+    ],
+
+    include_dirs: [
+    ],
+
+    header_libs: [
+        "libcedarc_headers",
+    ],
+
+    shared_libs: [
+        "libcutils",
+        "libutils",
+        "liblog",
+    ],
+}

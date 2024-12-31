@@ -45,18 +45,61 @@ constexpr char COMPONENT_NAME[] = "c2.allwinner.hevc.encoder";
 }  // namespace
 #define MAX_RC_LOOKAHEAD 1
 #define DEFAULT_RC_LOOKAHEAD 0
+
+void ParseGop(const C2StreamGopTuning::output &gop, uint32_t *syncInterval,
+              uint32_t *iInterval, uint32_t *maxBframes) {
+  uint32_t syncInt = 1;
+  uint32_t iInt = 1;
+  for (size_t i = 0; i < gop.flexCount(); ++i) {
+    const C2GopLayerStruct &layer = gop.m.values[i];
+    if (layer.count == UINT32_MAX) {
+      syncInt = 0;
+    } else if (syncInt <= UINT32_MAX / (layer.count + 1)) {
+      syncInt *= (layer.count + 1);
+    }
+    if ((layer.type_ & I_FRAME) == 0) {
+      if (layer.count == UINT32_MAX) {
+        iInt = 0;
+      } else if (iInt <= UINT32_MAX / (layer.count + 1)) {
+        iInt *= (layer.count + 1);
+      }
+    }
+    if (layer.type_ == C2Config::picture_type_t(P_FRAME | B_FRAME) &&
+        maxBframes) {
+      *maxBframes = layer.count;
+    }
+  }
+  if (syncInterval) {
+    *syncInterval = syncInt;
+  }
+  if (iInterval) {
+    *iInterval = iInt;
+  }
+}
+
 class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
  public:
   explicit IntfImpl(const std::shared_ptr<C2ReflectorHelper> &helper)
       : HwC2Interface<void>::BaseParams(
             helper, COMPONENT_NAME, C2Component::KIND_ENCODER,
-            C2Component::DOMAIN_VIDEO, MEDIA_MIMETYPE_VIDEO_AVC) {
+            C2Component::DOMAIN_VIDEO, MEDIA_MIMETYPE_VIDEO_HEVC) {
     noPrivateBuffers();
     noInputReferences();
     noOutputReferences();
     noTimeStretch();
     setDerivedInstance(this);
     mParaHelper = std::make_shared<VencParameterHelper>();
+    uint64_t grallocUsage =
+        GRALLOC_USAGE_HW_VIDEO_ENCODER | GRALLOC_USAGE_SW_READ_OFTEN;
+    uint64_t PASSTHROUGH_USAGE_MASK = ~static_cast<uint64_t>(
+        GRALLOC_USAGE_SW_READ_MASK | GRALLOC_USAGE_SW_WRITE_MASK |
+        GRALLOC_USAGE_PROTECTED);
+    uint64_t usage = ((grallocUsage & GRALLOC_USAGE_PROTECTED)
+                          ? C2MemoryUsage::READ_PROTECTED
+                          : 0) |
+                     (grallocUsage & PASSTHROUGH_USAGE_MASK)
+                     | ((grallocUsage & GRALLOC_USAGE_SW_READ_OFTEN) ? C2MemoryUsage::CPU_READ : 0);
+
 
     addParameter(
         DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
@@ -74,9 +117,8 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
                      .build());
 
     addParameter(
-        DefineParam(mParaHelper->mUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
-            .withConstValue(new C2StreamUsageTuning::input(
-                0u, (uint64_t)C2MemoryUsage::CPU_READ))
+        DefineParam(mUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
+            .withConstValue(new C2StreamUsageTuning::input(0u, (uint64_t)usage))
             .build());
 
     // matches size limits in codec library
@@ -84,11 +126,22 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         DefineParam(mParaHelper->mSize, C2_PARAMKEY_PICTURE_SIZE)
             .withDefault(new C2StreamPictureSizeInfo::input(0u, 320, 240))
             .withFields({
-                C2F(mParaHelper->mSize, width).inRange(2, 1920, 2),
-                C2F(mParaHelper->mSize, height).inRange(2, 1088, 2),
+                C2F(mParaHelper->mSize, width).inRange(2, 3840, 2),
+                C2F(mParaHelper->mSize, height).inRange(2, 3840, 2),
             })
             .withSetter(SizeSetter)
             .build());
+
+    addParameter(
+        DefineParam(mParaHelper->mGop, C2_PARAMKEY_GOP)
+            .withDefault(C2StreamGopTuning::output::AllocShared(
+                0 /* flexCount */, 0u /* stream */))
+            .withFields({C2F(mParaHelper->mGop, m.values[0].type_).any(),
+                         C2F(mParaHelper->mGop, m.values[0].count).any()})
+            .withSetter(GopSetter)
+            .build());
+
+
 
     addParameter(
         DefineParam(mParaHelper->mFrameRate, C2_PARAMKEY_FRAME_RATE)
@@ -118,6 +171,17 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
             .withSetter(BitrateSetter)
             .build());
 
+    addParameter(
+        DefineParam(mParaHelper->mIntraRefresh, C2_PARAMKEY_INTRA_REFRESH)
+            .withDefault(new C2StreamIntraRefreshTuning::output(
+                0u, C2Config::INTRA_REFRESH_DISABLED, 0.))
+            .withFields({C2F(mParaHelper->mIntraRefresh, mode)
+                             .oneOf({C2Config::INTRA_REFRESH_DISABLED,
+                                     C2Config::INTRA_REFRESH_ARBITRARY}),
+                         C2F(mParaHelper->mIntraRefresh, period).any()})
+            .withSetter(IntraRefreshSetter)
+            .build());
+
     // matches levels allowed within codec library
     addParameter(
         DefineParam(mParaHelper->mComplexity, C2_PARAMKEY_COMPLEXITY)
@@ -139,17 +203,19 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     addParameter(
         DefineParam(mParaHelper->mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
             .withDefault(new C2StreamProfileLevelInfo::output(
-                0u, PROFILE_HEVC_MAIN, LEVEL_HEVC_MAIN_1))
+                0u, C2Config::PROFILE_HEVC_MAIN, C2Config::LEVEL_HEVC_MAIN_1))
             .withFields({
                 C2F(mParaHelper->mProfileLevel, profile)
-                    .oneOf({C2Config::PROFILE_HEVC_MAIN,
-                            C2Config::PROFILE_HEVC_MAIN_STILL}),
+                    .oneOf({
+                        C2Config::PROFILE_HEVC_MAIN,
+                        C2Config::PROFILE_HEVC_MAIN_STILL,
+                    }),
                 C2F(mParaHelper->mProfileLevel, level)
-                    .oneOf({LEVEL_HEVC_MAIN_1, LEVEL_HEVC_MAIN_2,
-                            LEVEL_HEVC_MAIN_2_1, LEVEL_HEVC_MAIN_3,
-                            LEVEL_HEVC_MAIN_3_1, LEVEL_HEVC_MAIN_4,
-                            LEVEL_HEVC_MAIN_4_1, LEVEL_HEVC_MAIN_5,
-                            LEVEL_HEVC_MAIN_5_1, LEVEL_HEVC_MAIN_5_2}),
+                    .oneOf({C2Config::LEVEL_HEVC_MAIN_1, C2Config::LEVEL_HEVC_MAIN_2,
+                            C2Config::LEVEL_HEVC_MAIN_2_1, C2Config::LEVEL_HEVC_MAIN_3,
+                            C2Config::LEVEL_HEVC_MAIN_3_1, C2Config::LEVEL_HEVC_MAIN_4,
+                            C2Config::LEVEL_HEVC_MAIN_4_1, C2Config::LEVEL_HEVC_MAIN_5,
+                            C2Config::LEVEL_HEVC_MAIN_5_1, C2Config::LEVEL_HEVC_MAIN_5_2}),
             })
             .withSetter(ProfileLevelSetter, mParaHelper->mSize,
                         mParaHelper->mFrameRate, mParaHelper->mBitrate)
@@ -176,6 +242,85 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
                 Setter<decltype(
                     *mParaHelper->mSyncFramePeriod)>::StrictValueWithNoDeps)
             .build());
+
+    addParameter(
+        DefineParam(mParaHelper->mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
+            .withDefault(new C2StreamColorAspectsInfo::input(
+                0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
+                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+            .withFields(
+                {C2F(mParaHelper->mColorAspects, range)
+                     .inRange(C2Color::RANGE_UNSPECIFIED, C2Color::RANGE_OTHER),
+                 C2F(mParaHelper->mColorAspects, primaries)
+                     .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                              C2Color::PRIMARIES_OTHER),
+                 C2F(mParaHelper->mColorAspects, transfer)
+                     .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                              C2Color::TRANSFER_OTHER),
+                 C2F(mParaHelper->mColorAspects, matrix)
+                     .inRange(C2Color::MATRIX_UNSPECIFIED,
+                              C2Color::MATRIX_OTHER)})
+            .withSetter(ColorAspectsSetter)
+            .build());
+
+    addParameter(
+        DefineParam(mParaHelper->mCodedColorAspects,
+                    C2_PARAMKEY_VUI_COLOR_ASPECTS)
+            .withDefault(new C2StreamColorAspectsInfo::output(
+                0u, C2Color::RANGE_LIMITED, C2Color::PRIMARIES_UNSPECIFIED,
+                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+            .withFields(
+                {C2F(mParaHelper->mCodedColorAspects, range)
+                     .inRange(C2Color::RANGE_UNSPECIFIED, C2Color::RANGE_OTHER),
+                 C2F(mParaHelper->mCodedColorAspects, primaries)
+                     .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                              C2Color::PRIMARIES_OTHER),
+                 C2F(mParaHelper->mCodedColorAspects, transfer)
+                     .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                              C2Color::TRANSFER_OTHER),
+                 C2F(mParaHelper->mCodedColorAspects, matrix)
+                     .inRange(C2Color::MATRIX_UNSPECIFIED,
+                              C2Color::MATRIX_OTHER)})
+            .withSetter(CodedColorAspectsSetter, mParaHelper->mColorAspects)
+            .build());
+  }
+
+  static C2R ColorAspectsSetter(bool mayBlock,
+                                C2P<C2StreamColorAspectsInfo::input> &me) {
+    (void)mayBlock;
+    if (me.v.range > C2Color::RANGE_OTHER) {
+      me.set().range = C2Color::RANGE_OTHER;
+    }
+    if (me.v.primaries > C2Color::PRIMARIES_OTHER) {
+      me.set().primaries = C2Color::PRIMARIES_OTHER;
+    }
+    if (me.v.transfer > C2Color::TRANSFER_OTHER) {
+      me.set().transfer = C2Color::TRANSFER_OTHER;
+    }
+    if (me.v.matrix > C2Color::MATRIX_OTHER) {
+      me.set().matrix = C2Color::MATRIX_OTHER;
+    }
+    return C2R::Ok();
+  }
+
+  static C2R CodedColorAspectsSetter(
+      bool mayBlock, C2P<C2StreamColorAspectsInfo::output> &me,
+      const C2P<C2StreamColorAspectsInfo::input> &coded) {
+    (void)mayBlock;
+    me.set().range = coded.v.range;
+    me.set().primaries = coded.v.primaries;
+    me.set().transfer = coded.v.transfer;
+    me.set().matrix = coded.v.matrix;
+    return C2R::Ok();
+  }
+
+  static C2R InputDelaySetter(bool /*mayBlock*/,
+                              C2P<C2PortActualDelayTuning::input> &me,
+                              const C2P<C2StreamGopTuning::output> &gop) {
+    uint32_t maxBframes = 0;
+    ParseGop(gop.v, nullptr, nullptr, &maxBframes);
+    me.set().value = maxBframes;
+    return C2R::Ok();
   }
 
   static C2R BitrateSetter(bool /*mayBlock*/,
@@ -219,19 +364,19 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     };
 
     constexpr LevelLimits kLimits[] = {
-        {LEVEL_HEVC_MAIN_1, 552960, 36864, 128000},
-        {LEVEL_HEVC_MAIN_2, 3686400, 122880, 1500000},
-        {LEVEL_HEVC_MAIN_2_1, 7372800, 245760, 3000000},
-        {LEVEL_HEVC_MAIN_3, 16588800, 552960, 6000000},
-        {LEVEL_HEVC_MAIN_3_1, 33177600, 983040, 10000000},
-        {LEVEL_HEVC_MAIN_4, 66846720, 2228224, 12000000},
-        {LEVEL_HEVC_MAIN_4_1, 133693440, 2228224, 20000000},
-        {LEVEL_HEVC_MAIN_5, 267386880, 8912896, 25000000},
-        {LEVEL_HEVC_MAIN_5_1, 534773760, 8912896, 40000000},
-        {LEVEL_HEVC_MAIN_5_2, 1069547520, 8912896, 60000000},
-        {LEVEL_HEVC_MAIN_6, 1069547520, 35651584, 60000000},
-        {LEVEL_HEVC_MAIN_6_1, 2139095040, 35651584, 120000000},
-        {LEVEL_HEVC_MAIN_6_2, 4278190080, 35651584, 240000000},
+      { LEVEL_HEVC_MAIN_1,       552960,    36864,    128000 },
+      { LEVEL_HEVC_MAIN_2,      3686400,   122880,   1500000 },
+      { LEVEL_HEVC_MAIN_2_1,    7372800,   245760,   3000000 },
+      { LEVEL_HEVC_MAIN_3,     16588800,   552960,   6000000 },
+      { LEVEL_HEVC_MAIN_3_1,   33177600,   983040,  10000000 },
+      { LEVEL_HEVC_MAIN_4,     66846720,  2228224,  12000000 },
+      { LEVEL_HEVC_MAIN_4_1,  133693440,  2228224,  20000000 },
+      { LEVEL_HEVC_MAIN_5,    267386880,  8912896,  25000000 },
+      { LEVEL_HEVC_MAIN_5_1,  534773760,  8912896,  40000000 },
+      { LEVEL_HEVC_MAIN_5_2, 1069547520,  8912896,  60000000 },
+      { LEVEL_HEVC_MAIN_6,   1069547520, 35651584,  60000000 },
+      { LEVEL_HEVC_MAIN_6_1, 2139095040, 35651584, 120000000 },
+      { LEVEL_HEVC_MAIN_6_2, 4278190080, 35651584, 240000000 },
     };
 
     uint64_t samples = size.v.width * size.v.height;
@@ -244,6 +389,9 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     // By default needsUpdate = false in case the supplied level does meet
     // the requirements.
     bool needsUpdate = false;
+    if (!me.F(me.v.level).supportsAtAll(me.v.level)) {
+        needsUpdate = true;
+    }
     for (const LevelLimits &limit : kLimits) {
       if (samples <= limit.samples && samplesPerSec <= limit.samplesPerSec &&
           bitrate.v.value <= limit.bitrate) {
@@ -251,9 +399,9 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         // we haven't seen the supplied level yet, that means we don't
         // need the update.
         if (needsUpdate) {
-          // c2_logd("Given level %x does not cover current configuration: "
-          //    "adjusting to %x", me.v.level, limit.level);
-          // me.set().level = limit.level;
+           c2_logd("Given level %x does not cover current configuration: "
+              "adjusting to %x", me.v.level, limit.level);
+           me.set().level = limit.level;
         }
         found = true;
         break;
@@ -265,7 +413,7 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         needsUpdate = true;
       }
     }
-    if (!found) {
+    if (!found || me.v.level > LEVEL_HEVC_MAIN_5_2) {
       // We set to the highest supported level.
       me.set().level = LEVEL_HEVC_MAIN_5_2;
     }
@@ -297,6 +445,17 @@ class HevcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
   }
 
   std::shared_ptr<VencParameterHelper> mParaHelper;
+  std::shared_ptr<C2StreamUsageTuning::input> mUsage;
+  std::shared_ptr<C2StreamPictureSizeInfo::input> mSize;
+  std::shared_ptr<C2StreamFrameRateInfo::output> mFrameRate;
+  std::shared_ptr<C2StreamRequestSyncFrameTuning::output> mRequestSync;
+  std::shared_ptr<C2StreamIntraRefreshTuning::output> mIntraRefresh;
+  std::shared_ptr<C2StreamBitrateInfo::output> mBitrate;
+  std::shared_ptr<C2StreamProfileLevelInfo::output> mProfileLevel;
+  std::shared_ptr<C2StreamSyncFrameIntervalTuning::output> mSyncFramePeriod;
+  std::shared_ptr<C2StreamGopTuning::output> mGop;
+  std::shared_ptr<C2StreamPictureQuantizationTuning::output>
+      mPictureQuantization;
 };
 
 HevcEncComponent::HevcEncComponent(const char *name, c2_node_id_t id,
@@ -306,30 +465,80 @@ HevcEncComponent::HevcEncComponent(const char *name, c2_node_id_t id,
       mIntf(intfImpl) {
   mCodec = std::make_unique<VencComponent>(name, mIntf->mParaHelper);
   mCodec->setIntf(mIntf);
+  mCodecSoft = std::make_unique<HevcSoftEncComponent>(name, mIntf->mParaHelper);
+  mCodecSoft->setIntf(mIntf);
+  mUsedSoft = false;
 }
 
 HevcEncComponent::~HevcEncComponent() {}
 
-c2_status_t HevcEncComponent::onInit() { return mCodec->onInit(); }
+c2_status_t HevcEncComponent::onInit() {
+  c2_logv("input width %d, input height %d",
+    mIntf->mParaHelper->mSize->width, mIntf->mParaHelper->mSize->height);
 
-c2_status_t HevcEncComponent::onStart() { return mCodec->onStart(); }
+  if (mIntf->mParaHelper->mSize->width == 176
+      && mIntf->mParaHelper->mSize->height == 144) {
+    c2_logd("need to use HevcSoft");
+    mUsedSoft = true;
+  } else {
+    mUsedSoft = false;
+  }
 
-c2_status_t HevcEncComponent::onStop() { return mCodec->onStop(); }
+  if (mUsedSoft)
+    return mCodecSoft->onInit();
+  else
+    return mCodec->onInit();
+}
 
-void HevcEncComponent::onReset() { mCodec->onReset(); }
+c2_status_t HevcEncComponent::onStart() {
+  if (mUsedSoft)
+    return mCodecSoft->onStart();
+  else
+    return mCodec->onStart();
+}
 
-void HevcEncComponent::onRelease() { mCodec->onRelease(); }
+c2_status_t HevcEncComponent::onStop() {
+  if (mUsedSoft)
+    return mCodecSoft->onStop();
+  else
+    return mCodec->onStop();
+}
 
-c2_status_t HevcEncComponent::onFlush_sm() { return mCodec->onFlush_sm(); }
+void HevcEncComponent::onReset() {
+  if (mUsedSoft)
+    return mCodecSoft->onReset();
+  else
+    return mCodec->onReset();
+}
+
+void HevcEncComponent::onRelease() {
+  if (mUsedSoft)
+    mCodecSoft->onRelease();
+  else
+    mCodec->onRelease();
+}
+
+c2_status_t HevcEncComponent::onFlush_sm() {
+  if (mUsedSoft)
+    return mCodecSoft->onFlush_sm();
+  else
+    return mCodec->onFlush_sm();
+}
 
 void HevcEncComponent::process(const std::unique_ptr<C2Work> &work,
                                const std::shared_ptr<C2BlockPool> &pool) {
-  mCodec->process(work, pool);
+  if (mUsedSoft)
+    return mCodecSoft->process(work, pool);
+  else
+    return mCodec->process(work, pool);
 }
 
 c2_status_t HevcEncComponent::drain(uint32_t drainMode,
                                     const std::shared_ptr<C2BlockPool> &pool) {
-  return mCodec->drain(drainMode, pool);
+  if (mUsedSoft)
+    return mCodecSoft->drain(drainMode, pool);
+  else
+    return mCodec->drain(drainMode, pool);
 }
 
 class HevcEncComponentFactory : public C2ComponentFactory {

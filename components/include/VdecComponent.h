@@ -40,6 +40,8 @@
 #include "VdecParameterHelper.h"
 #include "vdecoder.h"
 #include <include/hardware/graphics-sunxi.h>
+#include "../DI/Deinterlace.h"
+#include "../extend/postprocess/postprocess.h"
 
 #define DEFAULT_VE_PIXEL_FORMAT PIXEL_FORMAT_YV12
 #define ENABLE_SCALEDOWN_WHEN_RESOLUTION_MOER_THAN_1080P (0)
@@ -49,11 +51,13 @@
 #define ENABLE_STATISTICS_TIME (0)
 #define MAX_INOUT_DIFF_NUM (16)
 #define DEFAULT_DISPLAY_HOLD_BUFFER_NUM (3)
-#define DEFAULT_DEINTERLACE_HOLD_BUFFER_NUM (2)
+#define DEFAULT_DEINTERLACE_HOLD_BUFFER_NUM (0)
 #define DEFAULT_ROTATION_HOLD_BUFFER_NUM (0)
 #define DEFAULT_SMOOTH_BUFFER_NUM (3)
 #define DEFAULT_DECODE_FRAME_PACKAGE (1)
 #define DEFAULT_DISPLAY_ERROR_FRAME (1)
+#define DEFAULT_DEINTERLACE_HOLD_BUFFER_NUM_EXT (8)
+#define DEFAULT_AISR_HOLD_BUFFER_NUM_EXT (2)
 
 constexpr size_t kSmoothnessFactor = 4;
 constexpr size_t kRenderingDepth = 3;
@@ -63,7 +67,7 @@ namespace android {
 
 class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
  public:
-  VdecComponent(const char *name,
+  VdecComponent(const char *name, c2_node_id_t id,
                 std::shared_ptr<VdecParameterHelper> paraHelper);
   /**
    * Initialize internal states of the component according to the config set
@@ -126,6 +130,18 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
     mWorkHandlerCb = cb;
   }
 
+  void setRuningComp(std::shared_ptr<C2Component> comp) {
+    if(mCurrentRuningComp == nullptr)
+      mCurrentRuningComp = comp;
+  }
+
+  void releaseRuningCompRef() {
+    if(mCurrentRuningComp) {
+      mCurrentRuningComp.reset();
+      mCurrentRuningComp = nullptr;
+    }
+  }
+
   std::shared_ptr<C2Buffer> createLinearBuffer(
       const std::shared_ptr<C2LinearBlock> &block);
 
@@ -173,6 +189,7 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
   char mOutFile[200];
 
   std::shared_ptr<C2DebugHelper> mDebug;
+  std::shared_ptr<C2Component> mCurrentRuningComp;
 
   typedef struct DECODERCONTEXT {
     typedef void *VideoDecoder;
@@ -183,6 +200,8 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
     VConfig mVConfig;
     bool mHadGetVideoFbmBufInfo;
     bool mInitOutBuffer;
+    //Indicate that if we need to pre-initialize buffer to black
+    bool mNeedPresetBuffers;
     // FOR keep holding buffers that are still refered by decoder.
     // erase one if released.
     std::map<const void *, std::shared_ptr<C2Buffer>> mHoldingC2Buffers;
@@ -202,14 +221,55 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
       int32_t mAfbcModeFlag;
       int32_t nHdrVideoFlag;
       int32_t mMetaDataBufferSize;
+      int32_t mProgressiveFlag;
     } BufferInfo;
     BufferInfo mBufferInfo;
   } Decoder;
 
+  typedef struct DEINTERLACECONTEXT {
+    Deinterlace *di;
+
+    bool mDeinterlaceFlag;
+    int32_t nDiProcessMode;
+    int32_t mProgressiveFlag;
+    unsigned int nProcessNum;
+    CdxDeinterlaceParamT diParams;
+
+    VideoPicture *pPrePrePicture;
+    VideoPicture *pPrePicture;
+    VideoPicture *pCurPicture;
+    VideoPicture *pDiOutPicture;
+    VideoPicture *pDiOutPicture1;
+    VideoPicture *pDiOutTnr;
+    VideoPicture *pDiOutTnr1;
+    VideoPicture *pDiOutTnr_p;
+    std::map<const int, std::shared_ptr<C2Buffer>> mHoldingC2Buffers;
+
+   enum VIDEO_RENDER_RESULT
+   {
+       VIDEO_RENDER_MESSAGE_COME      = 1,
+       VIDEO_RENDER_DEINTERLACE_RESET = 2,
+       VIDEO_RENDER_DROP_THE_PICTURE  = 3,
+       VIDEO_RENDER_THREAD_CONTINUE   = 4,
+   };
+
+  } Dicontext;
+
+  typedef struct AISRCONTEXT {
+    bool mSupportAISRFlag;
+    bool mAISRInitFlag;
+    PostProcess::Input input;
+    PostProcess::Output output;
+    std::unique_ptr<PostProcess> mPostProcess;
+  } AisrContext;
+
   std::mutex mHoldingC2BuffersLock;
   std::mutex mHoldingOutBlocksLock;
   std::mutex mInputFlagsWithTimeStampsLock;
+  std::mutex mHoldingC2BuffersLock4Di;
   Decoder mDecoder;
+  Dicontext mDi;
+  AisrContext mAisr;
 
   typedef struct INDEX_WITH_TIME {
     uint32_t index;
@@ -222,7 +282,7 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
   std::map<uint32_t, std::shared_ptr<C2Buffer>> mHoldingInputC2Buffers;
 
   std::map<uint64_t, uint32_t> mInputFlagsWithTimeStamps;
-
+  std::map<c2_status_t, uint64_t> fetchGBResults;
   std::atomic_bool mInputMetEos;
   std::atomic_bool mOutEosFlag;
   std::atomic_bool mSendOutEosFlag;
@@ -238,15 +298,27 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
   bool mReorderDepthInited;
   bool mDecoderErrorFlag;
   bool mSignalledError;
+  bool mEmptyWorkSend;
   uint32_t mEosCountDown;
   uint32_t mGetFbmRetryCount;
   int64_t mLastPts;
+
+  std::chrono::steady_clock::time_point mLastProcessTime;
+
+  std::chrono::steady_clock::time_point mLastSendFrameTime;
 
   c2_status_t destroyDecoder();
 
   c2_status_t createDecoder();
 
   c2_status_t initDecoder();
+
+  c2_status_t createDi();
+
+  c2_status_t destroyDi();
+
+  c2_status_t resetDi();
+
   void dealwithinitdate(
       const std::unique_ptr<C2Work> &work);
 
@@ -283,10 +355,32 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
           *mHoldingOutBlocks,
       VideoPicture *pVideoPicture, std::shared_ptr<C2GraphicBlock> *nOutBlock);
 
+  void transformBufFdToC2Buffer(
+      std::map<const int, std::shared_ptr<C2Buffer>> *HoldingC2Buffers,
+      int nBufFd, std::shared_ptr<C2Buffer> *nC2Buffers);
+
   int getVideoCodecFormat(const char *name, int32_t *codecFormat);
   void updateColorAspects(VideoPicture *pVideoPicture);
 
   uint32_t getHalPixelFormat(int32_t format);
+
+  int getVideoStreamInfo(VideoStreamInfo *VideoInfo);
+
+  /* DI Process */
+  int processDeinterlace(int nDeinterlaceTime);
+  int processProgressivePictureDi300(VideoPicture **ppCurPicture);
+  int processInterlacedPictureDi300(VideoPicture *pCurPicture);
+  int fetchDiHoldingC2Buffers(VideoPicture *pPicture);
+  void returnOldPic();
+  void releaseDiHoldingC2Buffers(int nBufFd, int Valid, uint32_t flags, long long nPts);
+
+  /* AISR Process */
+  bool enableAiSrFlag();
+  bool initAisr(VideoPicture *pVideoPicture);
+  bool processAndCloneSendWithAisr(VideoPicture *pVideoPicture);
+  c2_status_t fetchC2BuffersProcessAiSr(VideoPicture *pPicture,
+                              PostProcess::Input& in, PostProcess::Output& out);
+  void destoryAisr();
 
  private:
   class VdecBaseThread : public android::Thread {
@@ -330,13 +424,17 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
 
     virtual bool threadLoop() {
       {
-        std::lock_guard<std::mutex> lock(mLock);
+        mLock.lock();
         if (mRequestExit) {
+          mLock.unlock();
           return false;
         }
         if (mRequestSuspend) {
+          mLock.unlock();
+          usleep(2 * 1000);
           return true;
         }
+        mLock.unlock();
       }
       return mFuncs();
     }
@@ -374,6 +472,7 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
 
   std::function<void(std::unique_ptr<C2Work>)> mWorkHandlerCb;
   std::shared_ptr<HwC2Interface<void>::BaseParams> mIntf;
+  int SelectAiSrSize(int *nWAlign, int *nHAlign, int nWidth, int nHeight);
 };
 }  // namespace android
 #endif  // ANDROID_COMPONENTS_INCLUDE_VDECCOMPONENT_H_

@@ -182,6 +182,7 @@ class HwC2Component : public C2Component,
 
   enum {
     UNINITIALIZED,
+    RELEASED,
     STOPPED,
     RUNNING,
   };

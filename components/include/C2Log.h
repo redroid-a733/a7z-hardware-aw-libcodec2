@@ -22,6 +22,7 @@
 #include <log/log.h>
 
 #include <string>
+#include <sys/syscall.h>
 
 using namespace android;
 #define c2_logv(fmt, arg...) \
@@ -62,17 +63,21 @@ const std::string YUV_DUMP_EXT("yuv");
   {                                                                       \
     GETTIME(&mTimeStart, NULL);                                           \
     strcpy(mInFile, "");                                                  \
-    sprintf(mInFile, "%s_%ld.%ld.%s", INPUT_VDEC_DUMP_PATH.c_str(),       \
-            mTimeStart.tv_sec, mTimeStart.tv_usec, DAT_DUMP_EXT.c_str()); \
+    sprintf(mInFile, "%s_%ld.%ld(%ld_%ld).%s",                            \
+            INPUT_VDEC_DUMP_PATH.c_str(),                                 \
+            mTimeStart.tv_sec, mTimeStart.tv_usec,                        \
+            syscall(SYS_getpid), syscall(SYS_gettid),                     \
+            DAT_DUMP_EXT.c_str()); \
   }
 
 #define GENERATE_VDEC_OUTPUT_FILE_NAMES(width, height)                    \
   {                                                                       \
     GETTIME(&mTimeStart, NULL);                                           \
     strcpy(mOutFile, "");                                                 \
-    sprintf(mOutFile, "%s_%dx%d_%ld.%ld.%s", OUTPUT_VDEC_DUMP_PATH.c_str(),\
-            width, height,                                                \
-            mTimeStart.tv_sec, mTimeStart.tv_usec, YUV_DUMP_EXT.c_str()); \
+    sprintf(mOutFile, "%s_%dx%d_%ld.%ld(%ld_%ld).%s",                     \
+            OUTPUT_VDEC_DUMP_PATH.c_str(), width, height,                 \
+            mTimeStart.tv_sec, mTimeStart.tv_usec, syscall(SYS_getpid),   \
+            syscall(SYS_gettid), YUV_DUMP_EXT.c_str());                   \
   }
 
 
@@ -80,11 +85,15 @@ const std::string YUV_DUMP_EXT("yuv");
   {                                                                       \
     GETTIME(&mTimeStart, NULL);                                           \
     strcpy(mInFile, "");                                                  \
-    sprintf(mInFile, "%s_%ld.%ld.%s", INPUT_VENC_DUMP_PATH.c_str(),       \
-            mTimeStart.tv_sec, mTimeStart.tv_usec, YUV_DUMP_EXT.c_str()); \
+    sprintf(mInFile, "%s_%ld.%ld(%ld_%ld).%s",                            \
+            INPUT_VENC_DUMP_PATH.c_str(), mTimeStart.tv_sec,              \
+            mTimeStart.tv_usec, syscall(SYS_getpid), syscall(SYS_gettid), \
+            YUV_DUMP_EXT.c_str());                                        \
     strcpy(mOutFile, "");                                                 \
-    sprintf(mOutFile, "%s_%ld.%ld.%s", OUTPUT_VENC_DUMP_PATH.c_str(),     \
-            mTimeStart.tv_sec, mTimeStart.tv_usec, DAT_DUMP_EXT.c_str()); \
+    sprintf(mOutFile, "%s_%ld.%ld(%ld_%ld).%s",                           \
+            OUTPUT_VENC_DUMP_PATH.c_str(), mTimeStart.tv_sec,             \
+            mTimeStart.tv_usec, syscall(SYS_getpid), syscall(SYS_gettid), \
+            DAT_DUMP_EXT.c_str()); \
   }
 
 #define CREATE_DUMP_FILE(m_filename)                                     \

@@ -10,7 +10,6 @@ func globalDefaults(ctx android.BaseContext) ([]string) {
     var cppflags []string
 
     sdkVersion := ctx.AConfig().PlatformSdkVersion().FinalOrFutureInt()
-    fmt.Printf("codec2-config: sdkVersion[%d]\n", sdkVersion)
 
     config  := ctx.Config().VendorConfig("gpu").String("public_include_file")
     cppflags = append(cppflags, "-DGPU_PUBLIC_INCLUDE=\"" + config + "\"")
@@ -23,6 +22,11 @@ func globalDefaults(ctx android.BaseContext) ([]string) {
         cppflags = append(cppflags,"-DPLATFORM_SURPPORT_SECURE_OS=1")
     }
 
+    aisr := ctx.Config().VendorConfig("npu").String("support_aisr")
+    if len(aisr) > 0 && aisr != "false"{
+        cppflags = append(cppflags, "-DCONF_SUPPORT_AISR")
+    }
+
     switch sdkVersion { //after Q
         case 29:
            cppflags = append(cppflags,"-DCONF_Q_AND_NEWER")
@@ -33,25 +37,56 @@ func globalDefaults(ctx android.BaseContext) ([]string) {
     }
 
     board := ctx.AConfig().VendorConfig("vendor").String("board")
+    var hwvp9 = false
+    var hwvp9_yv12 = false
+    var di300 = false
+    var p2p4k = false
+    var hevcenc = false
+    var disablehdr = false
     switch board {
         case "jupiter":
-        cppflags = append(cppflags,"-DCONF_VP9_DEC=2")
-        fmt.Println("use aw hw vp9!")
+            cppflags = append(cppflags,"-DCONF_VP9_DEC=2")
+            fmt.Println("use aw hw vp9!")
+            hwvp9 = true
+            hevcenc = true
+            disablehdr = true
+            hwvp9_yv12 = true
+            cppflags = append(cppflags, "-DBUFFER_CACHESIZE=20")
+
         case "saturn":
-        cppflags = append(cppflags,"-DCONF_VP9_DEC=2")
-        fmt.Println("use aw hw vp9!")
-    default:
-        fmt.Println("default using software vp9 decoder")
+            hwvp9 = true
+            di300 = true
+
+        case "apollo":
+            hwvp9 = true
+            di300 = true
+            p2p4k = true
+
+        case "diana":
+            hwvp9 = true
+            p2p4k = true
+            di300 = true
+        default:
     }
+
+    if hwvp9 { cppflags = append(cppflags, "-DCONF_VP9_DEC=2") }
+    if hwvp9_yv12 { cppflags = append(cppflags, "-DCONF_VP9_YV12") }
+    if hevcenc { cppflags = append(cppflags, "-DCONF_HEVC_ENC") }
+    if di300 { cppflags = append(cppflags, "-DCONF_DI_300_SUPPORT") }
+    if p2p4k { cppflags = append(cppflags, "-DCONF_4K_P2P") }
+    if disablehdr { cppflags = append(cppflags, "-DCONF_DISABLE_HDR") }
 
     afbc := ctx.Config().VendorConfig("aw_media").String("afbc_mode")
-    if len(afbc) > 0 && afbc != "0"{
-        fmt.Printf("codec2-config: media afbc mode :[%s]\n", afbc)
+
+    if len(afbc) > 0 && afbc != "0" {
         cppflags = append(cppflags, "-DCONF_AFBC_ENABLE=" + afbc)
-    } else {
-        fmt.Printf("[%s] did not config afbc mode!\n", board)
     }
 
+    fmt.Printf("codec2-config: sdkVersion[%d], hwvp9[%v], hwvp9_yv12[%v], " +
+               "hevcenc[%v], di300[%v], p2p4k[%v], afbc[%v], hdrdisable[%v], " +
+               "aisr[%v]\n",
+                sdkVersion, hwvp9, hwvp9_yv12, hevcenc, di300, p2p4k, afbc,
+                disablehdr, aisr)
     return cppflags
 }
 

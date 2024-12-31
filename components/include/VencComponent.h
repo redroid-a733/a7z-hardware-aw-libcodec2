@@ -118,6 +118,7 @@ namespace android {
 #define MAX(a, b) ((a) > (b)) ? (a) : (b)
 #define ALIGN_XXB(y, x) (((x) + ((y)-1)) & ~((y)-1))
 #define ALIGN16(x) ((((x) + 15) >> 4) << 4)
+#define ALIGN64(x) ((((x) + 63) >> 6) << 6)
 #define ALIGN128(x) ((((x) + 127) >> 7) << 7)
 #define ALIGN4096(x) ((((x) + 4095) >> 12) << 12)
 
@@ -326,6 +327,26 @@ class VencComponent {
   bool mIntra4x4;
   bool mEntropyMode;
   bool mConstrainedIntraFlag;
+  bool mViewMapOnce;
+  bool mUseCacheMode;
+
+  uint8_t *mYPlane;
+  uint8_t *mUPlane;
+  uint8_t *mVPlane;
+  int32_t mYStride;
+  int32_t mUStride;
+  int32_t mVStride;
+  uint32_t mlayout_type;
+  int32_t mCacheSize;
+
+  struct CacheItem {
+      int key;
+      int fd;
+      unsigned char* pAddrPhyY;
+      unsigned char* pAddrPhyC;
+  };
+  std::list<struct CacheItem> mCacheList;
+  std::unordered_map<int, std::list<struct CacheItem>::iterator> mCacheMap;
 
   std::shared_ptr<C2LinearBlock> mOutBlock;
 
@@ -394,7 +415,7 @@ class VencComponent {
                                    const C2GraphicView *const input);
 
   c2_status_t copyYUVtoEncoder(VencInputBuffer *sInputBuffer, uint8_t *srcAddr,
-                               int stride, int height);
+                               int stride, int height, int srcStride);
 
 #ifndef CONF_ARMV7_A_NEON_
   c2_status_t ConvertRGBToPlanarYUVTwoPlane(uint8_t *dstY, uint8_t *dstU,
@@ -421,6 +442,8 @@ class VencComponent {
   uint32_t updateVencStride(uint32_t width);
   c2_status_t updateColorFormat(VideoEncoder *pEncoder,
                                 VENC_PIXEL_FMT colorFormat);
+  int getBufferCache(int fd, VencInputBuffer *sInputBuffer);
+  void clearBufferCache();
 
   // manage mBuffers carefully, otherwise memory would overwrite.
   std::map<int32_t, std::shared_ptr<C2Buffer>> mBuffers;

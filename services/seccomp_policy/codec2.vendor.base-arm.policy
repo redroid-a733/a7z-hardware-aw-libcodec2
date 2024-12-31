@@ -77,6 +77,12 @@ getrlimit: 1
 getdents64: 1
 getrandom: 1
 getppid: 1
+mmap: 1
+getuid: 1
+newfstatat: 1
+fstat: 1
+getrlimit: 1
+fstatfs: 1
 
 @include /system/etc/seccomp_policy/crash_dump.arm.policy
 

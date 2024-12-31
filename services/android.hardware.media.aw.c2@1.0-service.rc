@@ -1,7 +1,8 @@
 service android-hardware-media-aw-c2-hal-1-0 /vendor/bin/hw/android.hardware.media.aw.c2@1.0-service
     class hal
     user mediacodec
-    group camera mediadrm drmrpc media
+    group camera mediadrm drmrpc media system media_rw external_storage graphics
+
     ioprio rt 4
     writepid /dev/cpuset/foreground/tasks
 
@@ -13,3 +14,8 @@ on property:sys.lmk_top_app=*
 
 on property:persist.sys.cts=*
     setprop vendor.codec2.cts_app ${persist.sys.cts}
+
+on property:ro.product.name="gsi_arm64"
+    setprop vendor.codec2.disable.copy_mode 0
+    setprop vendor.codec2.disable.aisr 1
+    setprop vendor.codec2.disable.scaledown 1

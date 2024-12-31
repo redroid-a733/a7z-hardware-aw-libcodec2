@@ -37,6 +37,8 @@ namespace android {
 namespace {
 
 constexpr char COMPONENT_NAME[] = "c2.allwinner.vp9.decoder";
+constexpr uint32_t kDefaultInputDelay = 5;
+constexpr uint32_t kMaxInputDelay = 20;
 constexpr uint32_t kDefaultOutputDelay = 2;
 constexpr uint32_t kMaxOutputDelay = 20;
 }  // namespace
@@ -53,6 +55,16 @@ class Vp9DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     noInputLatency();
     noTimeStretch();
     mParaHelper = std::make_shared<VdecParameterHelper>();
+
+    addParameter(
+        DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
+            .withDefault(
+                new C2PortActualDelayTuning::input(kDefaultInputDelay))
+            .withFields(
+                {C2F(mActualInputDelay, value).inRange(0, kMaxInputDelay)})
+            .withSetter(
+                Setter<decltype(*mActualInputDelay)>::StrictValueWithNoDeps)
+            .build());
 
     addParameter(
         DefineParam(mActualOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
@@ -75,7 +87,7 @@ class Vp9DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
             .withDefault(new C2StreamPictureSizeInfo::output(0u, 1920, 1080))
             .withFields({
                 C2F(mParaHelper->mSize, width).inRange(32, 3840, 2),
-                C2F(mParaHelper->mSize, height).inRange(32, 2160, 2),
+                C2F(mParaHelper->mSize, height).inRange(32, 3840, 2),
             })
             .withSetter(SizeSetter)
             .build());
@@ -86,7 +98,13 @@ class Vp9DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
                 0u, C2Config::PROFILE_VP9_0, C2Config::LEVEL_VP9_5))
             .withFields(
                 {C2F(mParaHelper->mProfileLevel, profile)
-                     .oneOf({C2Config::PROFILE_VP9_0, C2Config::PROFILE_VP9_1}),
+                     .oneOf({C2Config::PROFILE_VP9_0,
+#ifdef CONF_DISABLE_HDR
+                          C2Config::PROFILE_VP9_1
+#else
+                          C2Config::PROFILE_VP9_2
+#endif
+                          }),
                  C2F(mParaHelper->mProfileLevel, level)
                      .oneOf({
                          C2Config::LEVEL_VP9_1,
@@ -268,7 +286,7 @@ Vp9DecComponent::Vp9DecComponent(const char *name, c2_node_id_t id,
     : HwC2Component(
           std::make_shared<HwC2Interface<IntfImpl>>(name, id, intfImpl)),
       mIntf(intfImpl) {
-  mCodec = std::make_unique<VdecComponent>(name, mIntf->mParaHelper);
+  mCodec = std::make_unique<VdecComponent>(name, id, mIntf->mParaHelper);
   mCodec->setWorkHandlerCb(
       std::bind(&Vp9DecComponent::handleWorkCb2, this, std::placeholders::_1));
   mCodec->setIntf(mIntf);
@@ -290,6 +308,7 @@ c2_status_t Vp9DecComponent::onFlush_sm() { return mCodec->onFlush_sm(); }
 
 void Vp9DecComponent::process(const std::unique_ptr<C2Work> &work,
                               const std::shared_ptr<C2BlockPool> &pool) {
+  mCodec->setRuningComp(shared_from_this());
   mCodec->process(work, pool);
 }
 

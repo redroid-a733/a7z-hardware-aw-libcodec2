@@ -109,19 +109,26 @@ void HwC2Component::WorkHandler::onMessageReceived(const sp<AMessage> &msg) {
     }
     case kWhatStop: {
       int32_t err = thiz->onStop();
+      thiz->mOutputBlockPool.reset();
       Reply(msg, &err);
       break;
     }
     case kWhatReset: {
       thiz->onReset();
+      thiz->mOutputBlockPool.reset();
       mRunning = false;
       Reply(msg);
       break;
     }
     case kWhatRelease: {
+      ALOGD("msg kWhatRelease");
+      int32_t noreply;
       thiz->onRelease();
+      thiz->mOutputBlockPool.reset();
       mRunning = false;
-      Reply(msg);
+      if (!msg->findInt32("noreply", &noreply)) {
+        Reply(msg);
+      }
       break;
     }
     default: {
@@ -188,10 +195,24 @@ std::list<std::unique_ptr<C2Work>> vec(std::unique_ptr<C2Work> work) {
 }
 
 void HwC2Component::handleWorkCb(std::unique_ptr<C2Work> work) {
-  std::shared_ptr<C2Component::Listener> listener =
-      mExecState.lock()->mListener;
-  listener->onWorkDone_nb(shared_from_this(), vec(std::move(work)));
-  ALOGV("call back work by handleWorkCb");
+
+  {
+    Mutexed<ExecState>::Locked state(mExecState);
+    if((work->result==C2_BAD_VALUE) && (state->mState != RELEASED)) {
+      ALOGW("comp err, release component!");
+      state->mState = RELEASED;
+      // We do not need reply here, just send message to notify msg thread to handle it.
+      // Because error callback is in work thread, and it will lead to dead lock if release()
+      // was called and forever wait work thread to be finished.
+      sp<AMessage> msg = new AMessage(WorkHandler::kWhatRelease, mHandler);
+      msg->setInt32("noreply", 1);
+      msg->post();
+    } else {
+        std::shared_ptr<C2Component::Listener> listener = state->mListener;
+        listener->onWorkDone_nb(shared_from_this(), vec(std::move(work)));
+        ALOGV("call back work by handleWorkCb");
+    }
+  }
 }
 
 HwC2Component::HwC2Component(const std::shared_ptr<C2ComponentInterface> &intf)
@@ -388,7 +409,15 @@ c2_status_t HwC2Component::reset() {
 }
 
 c2_status_t HwC2Component::release() {
-  ALOGV("release");
+  ALOGD("release");
+  {
+    Mutexed<ExecState>::Locked state(mExecState);
+    if(state->mState == RELEASED) {
+      ALOGD("we had already in release state!");
+      return C2_OK;
+    }
+    state->mState = RELEASED;
+  }
   sp<AMessage> reply;
   sp<AMessage> msg = new AMessage(WorkHandler::kWhatRelease, mHandler);
   msg->postAndAwaitResponse(&reply);

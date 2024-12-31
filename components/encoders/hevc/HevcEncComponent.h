@@ -22,8 +22,9 @@
 #include <map>
 #include <memory>
 
-#include <HwC2Component.h>
-#include <HwC2Interface.h>
+#include "HwC2Component.h"
+#include "HwC2Interface.h"
+#include "HevcSoftEncComponent.h"
 
 namespace android {
 
@@ -99,6 +100,8 @@ class HevcEncComponent : public HwC2Component {
 
  private:
   std::unique_ptr<VencComponent> mCodec;
+  std::unique_ptr<HevcSoftEncComponent> mCodecSoft;
+  bool mUsedSoft;
   C2_DO_NOT_COPY(HevcEncComponent);
 };
 

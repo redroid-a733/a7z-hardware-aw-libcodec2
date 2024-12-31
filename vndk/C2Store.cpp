@@ -43,7 +43,7 @@
 #include "C2HwSupport.h"
 
 #define MAX_COMPONENT_COUNTS   16
-static int32_t mComponentsNum = 0;
+static std::atomic_uint32_t mComponentsNum(0);
 
 namespace android {
 c2_status_t C2AwComponentStore::ComponentModule::init(std::string libPath) {
@@ -216,8 +216,8 @@ c2_status_t C2AwComponentStore::ComponentModule::createComponent(
   ALOGD("function %s. line %d.", __func__, __LINE__);
   std::shared_ptr<ComponentModule> module = shared_from_this();
   c2_status_t res = C2_OK;
-  if(mComponentsNum >= MAX_COMPONENT_COUNTS) {
-    ALOGE("Fail to create new component! It's up to max nums = %d", mComponentsNum);
+  if(mComponentsNum.load() >= MAX_COMPONENT_COUNTS) {
+    ALOGE("Fail to create new component! It's up to max nums = %d", mComponentsNum.load());
     res = C2_NO_MEMORY;
   } else {
     res= mComponentFactory->createComponent(
@@ -225,13 +225,13 @@ c2_status_t C2AwComponentStore::ComponentModule::createComponent(
         // capture module so that we ensure we still have it while deleting
         // component
         deleter(p);      // delete component first
-        mComponentsNum--;
-        ALOGD("Component release, total = %d", mComponentsNum);
+        mComponentsNum.fetch_sub(1, std::memory_order_relaxed);
+        ALOGD("Component release, total = %d", mComponentsNum.load());
         module.reset();  // remove module ref (not technically needed)
       });
     if(res == C2_OK) {
-      mComponentsNum++;
-      ALOGD("Component created, total = %d", mComponentsNum);
+      mComponentsNum.fetch_add(1, std::memory_order_relaxed);
+      ALOGD("Component created, total = %d", mComponentsNum.load());
     }
   }
   return res;
@@ -269,6 +269,7 @@ C2AwComponentStore::C2AwComponentStore()
     emplace("libcodec2_hw_mpeg1dec.so");
     emplace("libcodec2_hw_xviddec.so");
     emplace("libcodec2_hw_avcenc.so");
+    emplace("libcodec2_hw_vp8dec.so");
 #if(PLATFORM_SURPPORT_SECURE_OS == 1)
     ALOGD("load secure libs");
     emplace("libcodec2_hw_hevcdec_secure.so");
@@ -276,11 +277,14 @@ C2AwComponentStore::C2AwComponentStore()
 #ifdef CONF_VP9_DEC
     emplace("libcodec2_hw_vp9dec_secure.so");
 #endif
-
 #endif
-    emplace("libcodec2_hw_vp8dec.so");
+
 #ifdef CONF_VP9_DEC
     emplace("libcodec2_hw_vp9dec.so");
+#endif
+
+#ifdef CONF_HEVC_ENC
+    emplace("libcodec2_hw_hevcenc.so");
 #endif
   } else {
     ALOGD("do not load normal libs");
@@ -357,7 +361,7 @@ c2_status_t C2AwComponentStore::createComponent(
   std::shared_ptr<ComponentModule> module;
   c2_status_t res = findComponent(name, &module);
   if (res == C2_OK) {
-    res = module->createComponent(0, component);
+    res = module->createComponent(mComponentsNum.load(), component);
   }
   return res;
 }

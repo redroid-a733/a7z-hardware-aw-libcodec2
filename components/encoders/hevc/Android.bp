@@ -7,15 +7,17 @@ cc_library_shared {
         "codec2_defaults",
    ],
 
-    srcs: ["HevcEncComponent.cpp"],
+    srcs: [
+        "HevcEncComponent.cpp",
+        "HevcSoftEncComponent.cpp"
+    ],
 
     include_dirs: [
-        "external/libhevc/decoder",
-        "external/libhevc/common",
         "hardware/aw/libcodec2/components/include",
         "hardware/aw/libcodec2/vndk/include",
         "hardware/aw/gpu",
         "hardware/aw/gpu/include",
+        "external/libhevc",
     ],
 
     header_libs: [
@@ -28,4 +30,6 @@ cc_library_shared {
         "libcodec2_hw_common",
         "libawcodec2_vndk",
     ],
+
+    static_libs: ["libhevcenc"],
 }

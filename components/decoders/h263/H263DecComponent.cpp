@@ -87,8 +87,8 @@ class H263DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         DefineParam(mParaHelper->mSize, C2_PARAMKEY_PICTURE_SIZE)
             .withDefault(new C2StreamPictureSizeInfo::output(0u, 320, 240))
             .withFields({
-                C2F(mParaHelper->mSize, width).inRange(128, 1920, 16),
-                C2F(mParaHelper->mSize, height).inRange(96, 1088, 16),
+                C2F(mParaHelper->mSize, width).inRange(96, 1920, 2),
+                C2F(mParaHelper->mSize, height).inRange(96, 1088, 2),
             })
             .withSetter(SizeSetter)
             .build());
@@ -112,8 +112,8 @@ class H263DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         DefineParam(mParaHelper->mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
             .withDefault(new C2StreamMaxPictureSizeTuning::output(0u, 320, 240))
             .withFields({
-                C2F(mParaHelper->mSize, width).inRange(176, 1920, 16),
-                C2F(mParaHelper->mSize, height).inRange(144, 1088, 16),
+                C2F(mParaHelper->mSize, width).inRange(176, 1920, 2),
+                C2F(mParaHelper->mSize, height).inRange(144, 1088, 2),
             })
             .withSetter(MaxPictureSizeSetter, mParaHelper->mSize)
             .build());
@@ -144,7 +144,69 @@ class H263DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
             .withConstValue(defaultColorInfo)
             .build());
 
-    // TODO(kay): support more formats?
+    addParameter(
+        DefineParam(mParaHelper->mDefaultColorAspects,
+                    C2_PARAMKEY_DEFAULT_COLOR_ASPECTS)
+            .withDefault(new C2StreamColorAspectsTuning::output(
+                0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
+                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+            .withFields(
+                {C2F(mParaHelper->mDefaultColorAspects, range)
+                     .inRange(C2Color::RANGE_UNSPECIFIED, C2Color::RANGE_OTHER),
+                 C2F(mParaHelper->mDefaultColorAspects, primaries)
+                     .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                              C2Color::PRIMARIES_OTHER),
+                 C2F(mParaHelper->mDefaultColorAspects, transfer)
+                     .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                              C2Color::TRANSFER_OTHER),
+                 C2F(mParaHelper->mDefaultColorAspects, matrix)
+                     .inRange(C2Color::MATRIX_UNSPECIFIED,
+                              C2Color::MATRIX_OTHER)})
+            .withSetter(DefaultColorAspectsSetter)
+            .build());
+
+    addParameter(
+        DefineParam(mParaHelper->mCodedColorAspects,
+                    C2_PARAMKEY_VUI_COLOR_ASPECTS)
+            .withDefault(new C2StreamColorAspectsInfo::input(
+                0u, C2Color::RANGE_LIMITED, C2Color::PRIMARIES_UNSPECIFIED,
+                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+            .withFields(
+                {C2F(mParaHelper->mCodedColorAspects, range)
+                     .inRange(C2Color::RANGE_UNSPECIFIED, C2Color::RANGE_OTHER),
+                 C2F(mParaHelper->mCodedColorAspects, primaries)
+                     .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                              C2Color::PRIMARIES_OTHER),
+                 C2F(mParaHelper->mCodedColorAspects, transfer)
+                     .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                              C2Color::TRANSFER_OTHER),
+                 C2F(mParaHelper->mCodedColorAspects, matrix)
+                     .inRange(C2Color::MATRIX_UNSPECIFIED,
+                              C2Color::MATRIX_OTHER)})
+            .withSetter(CodedColorAspectsSetter)
+            .build());
+
+    addParameter(
+        DefineParam(mParaHelper->mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
+            .withDefault(new C2StreamColorAspectsInfo::output(
+                0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
+                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+            .withFields(
+                {C2F(mParaHelper->mColorAspects, range)
+                     .inRange(C2Color::RANGE_UNSPECIFIED, C2Color::RANGE_OTHER),
+                 C2F(mParaHelper->mColorAspects, primaries)
+                     .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                              C2Color::PRIMARIES_OTHER),
+                 C2F(mParaHelper->mColorAspects, transfer)
+                     .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                              C2Color::TRANSFER_OTHER),
+                 C2F(mParaHelper->mColorAspects, matrix)
+                     .inRange(C2Color::MATRIX_UNSPECIFIED,
+                              C2Color::MATRIX_OTHER)})
+            .withSetter(ColorAspectsSetter, mParaHelper->mDefaultColorAspects,
+                        mParaHelper->mCodedColorAspects)
+            .build());
+
     addParameter(
         DefineParam(mParaHelper->mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
             .withConstValue(new C2StreamPixelFormatInfo::output(
@@ -192,6 +254,57 @@ class H263DecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     return C2R::Ok();
   }
 
+  static C2R DefaultColorAspectsSetter(
+      bool /*mayBlock*/, C2P<C2StreamColorAspectsTuning::output> &me) {
+    if (me.v.range > C2Color::RANGE_OTHER) {
+      me.set().range = C2Color::RANGE_OTHER;
+    }
+    if (me.v.primaries > C2Color::PRIMARIES_OTHER) {
+      me.set().primaries = C2Color::PRIMARIES_OTHER;
+    }
+    if (me.v.transfer > C2Color::TRANSFER_OTHER) {
+      me.set().transfer = C2Color::TRANSFER_OTHER;
+    }
+    if (me.v.matrix > C2Color::MATRIX_OTHER) {
+      me.set().matrix = C2Color::MATRIX_OTHER;
+    }
+    return C2R::Ok();
+  }
+
+  static C2R CodedColorAspectsSetter(bool /*mayBlock*/,
+                                     C2P<C2StreamColorAspectsInfo::input> &me) {
+    if (me.v.range > C2Color::RANGE_OTHER) {
+      me.set().range = C2Color::RANGE_OTHER;
+    }
+    if (me.v.primaries > C2Color::PRIMARIES_OTHER) {
+      me.set().primaries = C2Color::PRIMARIES_OTHER;
+    }
+    if (me.v.transfer > C2Color::TRANSFER_OTHER) {
+      me.set().transfer = C2Color::TRANSFER_OTHER;
+    }
+    if (me.v.matrix > C2Color::MATRIX_OTHER) {
+      me.set().matrix = C2Color::MATRIX_OTHER;
+    }
+    return C2R::Ok();
+  }
+
+  static C2R ColorAspectsSetter(
+      bool /*mayBlock*/, C2P<C2StreamColorAspectsInfo::output> &me,
+      const C2P<C2StreamColorAspectsTuning::output> &def,
+      const C2P<C2StreamColorAspectsInfo::input> &coded) {
+    me.set().range =
+        coded.v.range == RANGE_UNSPECIFIED ? def.v.range : coded.v.range;
+    me.set().primaries = coded.v.primaries == PRIMARIES_UNSPECIFIED
+                             ? def.v.primaries
+                             : coded.v.primaries;
+    me.set().transfer = coded.v.transfer == TRANSFER_UNSPECIFIED
+                            ? def.v.transfer
+                            : coded.v.transfer;
+    me.set().matrix =
+        coded.v.matrix == MATRIX_UNSPECIFIED ? def.v.matrix : coded.v.matrix;
+    return C2R::Ok();
+  }
+
   std::shared_ptr<VdecParameterHelper> mParaHelper;
 };
 
@@ -204,7 +317,7 @@ H263DecComponent::H263DecComponent(const char *name, c2_node_id_t id,
     : HwC2Component(
           std::make_shared<HwC2Interface<IntfImpl>>(name, id, intfImpl)),
       mIntf(intfImpl) {
-  mCodec = std::make_unique<VdecComponent>(name, mIntf->mParaHelper);
+  mCodec = std::make_unique<VdecComponent>(name, id, mIntf->mParaHelper);
   mCodec->setNeedsCodecConfig(false);
   mCodec->setWorkHandlerCb(
       std::bind(&H263DecComponent::handleWorkCb2, this, std::placeholders::_1));
@@ -227,6 +340,7 @@ c2_status_t H263DecComponent::onFlush_sm() { return mCodec->onFlush_sm(); }
 
 void H263DecComponent::process(const std::unique_ptr<C2Work> &work,
                                const std::shared_ptr<C2BlockPool> &pool) {
+  mCodec->setRuningComp(shared_from_this());
   mCodec->process(work, pool);
 }
 

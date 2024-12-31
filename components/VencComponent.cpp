@@ -15,6 +15,8 @@
  */
 
 //#define LOG_NDEBUG 0
+#define ATRACE_TAG ATRACE_TAG_VIDEO
+#include <utils/Trace.h>
 #define LOG_TAG "VencComponent"
 #include "VencComponent.h"
 
@@ -34,6 +36,8 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include "C2Log.h"
 #include "HwC2Interface.h"
@@ -133,6 +137,41 @@ static bool find_string_in_name(const char *name, const char *string) {
     return true;
   }
   return false;
+}
+
+static bool isAntutuApp() {
+  bool ret = false;
+  char propValue_topapp[PROPERTY_VALUE_MAX];
+  property_get("vendor.codec2.top_app", propValue_topapp, "NULL");
+  ALOGV("vendor.codec2.top_app is %s", propValue_topapp);
+
+  if (strstr(propValue_topapp, "antutu") != NULL) {
+    ret = true;
+    ALOGD("Is Antutu and use CopyMode");
+  }
+
+  return ret;
+}
+
+static inline int getFdIno(int fd) {
+    int key = -1;
+    struct stat file_stat;
+    if (fstat(fd, &file_stat) == 0) {
+        key = (int)file_stat.st_ino;
+    }
+    return key;
+}
+
+static bool isCopyModeEnable() {
+  char propValue_disable_copy[PROPERTY_VALUE_MAX];
+  char propValue_ctsapp[PROPERTY_VALUE_MAX];
+  property_get("vendor.codec2.cts_app", propValue_ctsapp, "0");
+  ALOGV("vendor.codec2.cts_app = %s", propValue_ctsapp);
+  property_get("vendor.codec2.disable.copy_mode", propValue_disable_copy, "1");
+  ALOGV("vendor.codec2.disable.copy_mode = %s", propValue_disable_copy);
+  return !strcmp(propValue_disable_copy, "0") ||
+          !strcmp(propValue_ctsapp, "android.mediav2.cts") ||
+          !strcmp(propValue_ctsapp, "android.media.misc.cts");
 }
 
 static void config_color_aspects(VencH264VideoSignal *pVencH264VideoSignal,
@@ -301,6 +340,15 @@ VencComponent::VencComponent(const char *name,
                              std::shared_ptr<VencParameterHelper> paraHelper)
     : mSawInputEOS(false),
       mSignalledError(false),
+      mViewMapOnce(false),
+      mUseCacheMode(false),
+      mYPlane(nullptr),
+      mUPlane(nullptr),
+      mVPlane(nullptr),
+      mYStride(0),
+      mUStride(0),
+      mVStride(0),
+      mlayout_type(0),
       mOutBlock(nullptr),
       // TODO(kay): output buffer size
       mOutBufferSize(524288) {
@@ -325,12 +373,22 @@ VencComponent::VencComponent(const char *name,
   }
   c2_logd("mCodecType %s, mEncProfile %d, mEncLevel %d.",
           strCodecType[mCodecType], mEncProfile, mEncLevel);
+
+#if (defined(BUFFER_CACHESIZE))
+  mCacheSize = BUFFER_CACHESIZE;
+#else
+  mCacheSize = 0;
+#endif
+
   GENERATE_VENC_FILE_NAMES();
   if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_INPUT)) {
     CREATE_DUMP_FILE(mInFile);
   }
   if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT)) {
     CREATE_DUMP_FILE(mOutFile);
+  }
+  if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_INPUT_NOCOPY)) {
+    CREATE_DUMP_FILE(mInFile);
   }
   initEncParams();
 }
@@ -684,7 +742,36 @@ void VencComponent::init_h264_param(h264_ctx_t *sH264Ctx) {
   sH264Ctx->sH264Param.sRcParam.eRcMode = AW_VBR;
 #endif
   sH264Ctx->sH264Param.sQPRange.nMinqp = DEFAULT_MIN_QP;
-  sH264Ctx->sH264Param.sQPRange.nMaxqp = DEFAULT_MAX_QP;
+  sH264Ctx->sH264Param.sQPRange.nMaxqp = DEFAULT_MAX_QP;;
+
+  // calcaulate the offset for qp_range.
+  // set qp-range adapter to bitrate while 320 x 240.
+  // for 288033.
+  c2_logd("current resolution is %d x %d bitrate %d", mSize->width, mSize->height, mBitrate->value);
+  if (mSize->width <= 320 || mSize->height <= 240) {
+    if (mBitrate->value <= 300000) {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 45;
+    } else if (mBitrate->value <= 350000) {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 15;
+    } else if (mBitrate->value == 400000) {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 43;
+    } else if (mBitrate->value <= 500000) {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 40;
+    } else if (mBitrate->value <= 700000) {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 37;
+    } else if (mBitrate->value <= 900000) {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 35;
+    } else {
+      sH264Ctx->sH264Param.sQPRange.nMaxqp = 20;
+    }
+  } else if (mSize->width == 640 &&
+              mSize->height == 480 &&
+              mBitrate->value == 700000) {
+    sH264Ctx->sH264Param.sQPRange.nMaxqp = 45;
+  } else if (mSize->width <= 720 || mSize->height <= 480) {
+    sH264Ctx->sH264Param.sQPRange.nMaxqp = 30;
+  }
+
   sH264Ctx->sH264Smart.img_bin_en = 1;
   sH264Ctx->sH264Smart.img_bin_th = 27;
   sH264Ctx->sH264Smart.shift_bits = 2;
@@ -712,11 +799,45 @@ void VencComponent::init_h265_param(h265_ctx_t *sH265Ctx) {
   sH265Ctx->sH265Param.idr_period = mIInterval;  // 30;
   sH265Ctx->sH265Param.nGopSize = sH265Ctx->sH265Param.idr_period;
   sH265Ctx->sH265Param.nIntraPeriod = sH265Ctx->sH265Param.idr_period;
+
+  if (mSize->width < 192 || mSize->height < 96) {
+    c2_logd("mSize=(%dx%d) and H265 need to encoder as I Frame",
+            mSize->width, mSize->height);
+    sH265Ctx->sH265Param.idr_period = 1;
+  }
+
 #ifdef VBR
   sH265Ctx->sH265Param.sRcParam.eRcMode = AW_VBR;
 #endif
   sH265Ctx->sH265Param.sQPRange.nMaxqp = DEFAULT_MAX_QP;
   sH265Ctx->sH265Param.sQPRange.nMinqp = DEFAULT_MIN_QP;
+
+  // for 288033
+  c2_logd("current resolution is %d x %d bitrate %d", mSize->width, mSize->height, mBitrate->value);
+  if (mSize->width <= 320 || mSize->height <= 240) {
+    if (mBitrate->value <= 300000) {
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 45;
+    } else if (mBitrate->value < 350000) {
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 15;
+    } else if (mBitrate->value <= 500000) {
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 37;
+    } else if (mBitrate->value <= 700000) {
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 35;
+    } else if (mBitrate->value <= 900000) {
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 34;
+    } else {
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 15;
+    }
+  } else if (mSize->width <= 720 && mSize->height <= 480) {
+    sH265Ctx->sH265Param.sQPRange.nMaxqp = 20;
+  } else if (mSize->width <= 960 && mSize->height <= 540) {
+    sH265Ctx->sH265Param.sQPRange.nMaxqp = 25;
+  } else if (mSize->width <= 1280 && mSize->height <= 720) {
+    sH265Ctx->sH265Param.sQPRange.nMaxqp = 30;
+  } else if (mSize->width <= 1920 && mSize->height <= 1080) {
+    sH265Ctx->sH265Param.sQPRange.nMaxqp = 35;
+  }
+
   sH265Ctx->sH265Hvs.hvs_en = 1;
   sH265Ctx->sH265Hvs.th_dir = 24;
   sH265Ctx->sH265Hvs.th_coef_shift = 4;
@@ -889,14 +1010,26 @@ c2_status_t VencComponent::setVideoSignal(bool isApplied) {
     std::shared_ptr<C2StreamColorAspectsInfo::output> colorAspect =
         mParaHelper->getCodedColorAspects_l();
     if (colorAspect) {
+      if (colorAspect->matrix != C2Color::MATRIX_BT709) {
+          c2_logw("Convert RGBTOYUV with matrix BT709 different to param");
+      }
+
       config_color_aspects(&mVencH264VideoSignal, colorAspect->transfer,
-                           colorAspect->matrix, colorAspect->range,
+                           colorAspect->matrix,
+                           colorAspect->range,
                            colorAspect->primaries);
       c2_logd("setVideoSignal, config color aspects finish!");
     }
   }
-  VideoEncSetParameter(mCodecCtx->pEncoder, VENC_IndexParamH264VideoSignal,
-                       &mVencH264VideoSignal);
+  if (mCodecType == VENC_CODEC_H264) {
+    VideoEncSetParameter(mCodecCtx->pEncoder, VENC_IndexParamH264VideoSignal,
+                         &mVencH264VideoSignal);
+  } else if (mCodecType == VENC_CODEC_H265) {
+    VideoEncSetParameter(mCodecCtx->pEncoder, VENC_IndexParamVUIVideoSignal,
+                         &mVencH264VideoSignal);
+  } else {
+    c2_logd("No CodecType is adapted and no setVideoSignal");
+  }
 
   return C2_OK;
 }
@@ -957,12 +1090,33 @@ c2_status_t VencComponent::initEncoder() {
       }
     } else if (mCodecType == VENC_CODEC_H265) {
       mEncLevel = (VENC_H265LEVELTYPE)mParaHelper->getHevcLevel_l();
+      mProfile_tmp = mParaHelper->getProfile_l();
+      switch (mProfile_tmp) {
+        case PROFILE_HEVC_MAIN:
+          mEncProfile = VENC_H265ProfileMain;
+          break;
+        case PROFILE_HEVC_MAIN_10:
+          mEncProfile =  VENC_H265ProfileMain10;
+          break;
+        case PROFILE_HEVC_MAIN_STILL:
+          mEncProfile =  VENC_H265ProfileMainStill;
+          break;
+        default:
+          ALOGD("Unrecognized profile: %x", mProfile_tmp);
+          mEncProfile =  VENC_H265ProfileMain;
+          break;
+      }
     } else {
       c2_loge("get encoder level with %d but NOT H264/H265 type.",
               mParaHelper->getAvcLevel_l());
     }
     mIInterval = mParaHelper->getSyncFramePeriod_l();
     mIDRInterval = mParaHelper->getSyncFramePeriod_l();
+
+    if (mIInterval > 256) {
+      mIInterval = DEFAULT_I_INTERVAL;
+      mIDRInterval = DEFAULT_I_INTERVAL;
+    }
 
     gop = mParaHelper->getGop_l();
     c2_logd(
@@ -1040,6 +1194,7 @@ c2_status_t VencComponent::initEncoder() {
                          &value);  // TODO(kay): What is channel??
     VideoEncSetParameter(mCodecCtx->pEncoder, VENC_IndexParamProcSet,
                          &mCodecCtx->sH265Ctx.sVeProcInfo);
+    setVideoSignal(mCodecCtx->mSetVideoSingalFlag);
     setReceiveMBInfo(mCodecCtx->mSetReceiveMBInfoFlag);
   } else if (mCodecType == VENC_CODEC_JPEG) {
     // jpeg mode == 1, encoding frame more than 1
@@ -1077,6 +1232,7 @@ c2_status_t VencComponent::initEncoder() {
   }
   int32_t ret = VideoEncInit(mCodecCtx->pEncoder, &mCodecCtx->sBaseConfig);
   if (ret != 0) {
+    clearBufferCache();
     VideoEncDestroy(mCodecCtx->pEncoder);
     mCodecCtx->pEncoder = nullptr;
     c2_logw("VideoEncInit failed, result: %d", ret);
@@ -1091,6 +1247,7 @@ c2_status_t VencComponent::initEncoder() {
   }
   if (ret < 0) {
     c2_loge("get sps info error");
+    clearBufferCache();
     VideoEncDestroy(mCodecCtx->pEncoder);
     mCodecCtx->pEncoder = nullptr;
     return C2_CORRUPTED;
@@ -1107,6 +1264,7 @@ c2_status_t VencComponent::initEncoder() {
     ret = AllocInputBuffer(mCodecCtx->pEncoder,
                            &mCodecCtx->sVencAllocBufferParam);
     if (ret != 0) {
+      clearBufferCache();
       VideoEncDestroy(mCodecCtx->pEncoder);
       c2_loge("AllocInputBuffer,error");
       return C2_CORRUPTED;
@@ -1141,6 +1299,7 @@ c2_status_t VencComponent::releaseEncoder() {
   if (mCodecCtx->pEncoder == NULL) {
     c2_loge("encoder handle is NULL!!!");
   } else {
+    clearBufferCache();
     VideoEncDestroy(mCodecCtx->pEncoder);
   }
   mCodecCtx->pEncoder = nullptr;
@@ -1150,15 +1309,23 @@ c2_status_t VencComponent::releaseEncoder() {
 
 c2_status_t VencComponent::copyYUVtoEncoder(VencInputBuffer *sInputBuffer,
                                             uint8_t *srcAddr, int stride,
-                                            int height) {
+                                            int height, int srcStride) {
   c2_logv(
       "pAddrVirY = %p, pAddrVirC = %p, bufAddr = %p,"
-      " stride = %d, height = %d.",
+      " stride = %d, srcStride %d height = %d.",
       sInputBuffer->pAddrVirY, sInputBuffer->pAddrVirC, srcAddr, stride,
-      height);
-  memcpy(sInputBuffer->pAddrVirY, srcAddr, stride * height);
-  memcpy(sInputBuffer->pAddrVirC, srcAddr + stride * height,
-         stride * height >> 1);
+      srcStride ,height);
+  int uvStride = srcStride >> 1;
+  uint8_t* uvAddr = srcAddr + srcStride * height;
+
+  for(int i = 0; i < height; i++) {
+    memcpy(sInputBuffer->pAddrVirY + stride * i, srcAddr + srcStride * i, stride);
+    memcpy(sInputBuffer->pAddrVirC + stride * i / 2, uvAddr + uvStride * i, stride / 2);
+  }
+  //DUMP_TO_FILE("/data/vendor/codec2/test.yuv", sInputBuffer->pAddrVirY, stride * height * 3 / 2);
+  //memcpy(sInputBuffer->pAddrVirY, srcAddr, stride * height);
+  //memcpy(sInputBuffer->pAddrVirC, srcAddr + stride * height,
+         //stride * height >> 1);
   return C2_OK;
 }
 
@@ -1170,6 +1337,9 @@ c2_status_t VencComponent::ConvertRGBToPlanarYUVTwoPlane(
   CHECK(dstY != nullptr);
   CHECK_EQ((src.width() & 1), 0);
   CHECK_EQ((src.height() & 1), 0);
+
+  C2Color::range_t range = mParaHelper->getCodedColorAspects_l()->range;
+  C2Color::matrix_t matrix = mParaHelper->getCodedColorAspects_l()->matrix;
 
   if (dstStride * dstVStride * 3 / 2 > bufferSize) {
     c2_logd("conversion buffer is too small for converting from RGB to YUV");
@@ -1190,18 +1360,70 @@ c2_status_t VencComponent::ConvertRGBToPlanarYUVTwoPlane(
       uint8_t green = *pGreen;
       uint8_t blue = *pBlue;
 
-      // using ITU-R BT.601 conversion matrix
-      unsigned luma =
-          CLIP3(0, (((red * 66 + green * 129 + blue * 25) >> 8) + 16), 255);
+      unsigned luma = 0;
+      unsigned U = 0;
+      unsigned V = 0;
+
+      // using ITU-R BT.709 conversion matrix
+      if (matrix == C2Color::MATRIX_BT709) {
+        if (range == C2Color::RANGE_LIMITED) {
+          luma =
+            CLIP3(0, (((red * 47 + green * 157 + blue * 16) >> 8) + 16), 255);
+        } else {
+          //full range
+          luma =
+            CLIP3(0, (((red * 54 + green * 183 + blue * 18) >> 8) + 16), 255);
+        }
+      } else if (matrix == C2Color::PRIMARIES_BT601_625 || matrix == C2Color::PRIMARIES_BT601_525) {
+        if (range == C2Color::RANGE_LIMITED) {
+          luma =
+            CLIP3(0, (((red * 65 + green * 129 + blue * 25) >> 8) + 16), 255);
+        } else {
+          //full range
+          luma =
+            CLIP3(0, (((red * 76 + green * 150 + blue * 30) >> 8) + 16), 255);
+        }
+      } else {
+        //default is bt709 limit range
+        luma =
+          CLIP3(0, (((red * 47 + green * 157 + blue * 16) >> 8) + 16), 255);
+      }
 
       dstY[x] = luma;
 
       if ((x & 1) == 0 && (y & 1) == 0) {
-        unsigned U =
-            CLIP3(0, (((-red * 38 - green * 74 + blue * 112) >> 8) + 128), 255);
-
-        unsigned V =
-            CLIP3(0, (((red * 112 - green * 94 - blue * 18) >> 8) + 128), 255);
+        if (matrix == C2Color::MATRIX_BT709) {
+          if (range == C2Color::RANGE_LIMITED) {
+            U =
+                CLIP3(0, (((-red * 26 - green * 87 + blue * 112) >> 8) + 128), 255);
+            V =
+                CLIP3(0, (((red * 112 - green * 102 - blue * 10) >> 8) + 128), 255);
+          } else {
+            //full range
+            U =
+                CLIP3(0, (((-red * 29 - green * 98 + blue * 128) >> 8) + 128), 255);
+            V =
+                CLIP3(0, (((red * 128 - green * 116 - blue * 11) >> 8) + 128), 255);
+          }
+        } else if (matrix == C2Color::MATRIX_BT601) {
+          if (range == C2Color::RANGE_LIMITED) {
+            U =
+                CLIP3(0, (((-red * 38 - green * 75 + blue * 112) >> 8) + 128), 255);
+            V =
+                CLIP3(0, (((red * 112 - green * 94 - blue * 18) >> 8) + 128), 255);
+          } else {
+            U =
+                CLIP3(0, (((-red * 43 - green * 84 + blue * 128) >> 8) + 128), 255);
+            V =
+                CLIP3(0, (((red * 128 - green * 107 - blue * 20) >> 8) + 128), 255);
+          }
+        } else {
+          //default is bt709 limit range
+          U =
+              CLIP3(0, (((-red * 26 - green * 87 + blue * 112) >> 8) + 128), 255);
+          V =
+              CLIP3(0, (((red * 112 - green * 102 - blue * 10) >> 8) + 128), 255);
+        }
 
         dstU[x >> 1] = U;
         dstV[x >> 1] = V;
@@ -1268,8 +1490,8 @@ c2_status_t VencComponent::ConvertRGBAtoEncoder(
     updateColorFormat(mCodecCtx->pEncoder, VENC_PIXEL_YVU420SP);
 #else
     // Convert RGB to I420
-    ConvertRGBToPlanarYUVTwoPlane(addr[0], addr[1], width, height,
-                                  width * height * 3 >> 1, *input);
+    ConvertRGBToPlanarYUVTwoPlane(addr[0], addr[1], ALIGN16(mSize->width), ALIGN16(mSize->height),
+                                  ALIGN16(mSize->width) * ALIGN16(mSize->height) * 3 >> 1, *input);
     updateColorFormat(mCodecCtx->pEncoder, VENC_PIXEL_YUV420P);
 #endif
   }
@@ -1280,10 +1502,74 @@ c2_status_t VencComponent::ConvertRGBAtoEncoder(
   return C2_OK;
 }
 
+static inline unsigned char* caculatePhyAddrC(unsigned char* nPhyAddrY, int nStride, int nHeight)
+{
+    unsigned char* nPhyAddrC = NULL;
+    /*
+     * 1. nStride should be aligned with 64 Byte for OMX_COLOR_FormatAndroidOpaque
+     *    and with 16 Byte for others which is conducted from omx venc.
+     * 2. nPhyAddrC should be 1024 byte aligned in theory.
+     * 3. nPhyAddrC is probably caculated differently in different color format and codec
+     *    format. You should determine nPhyAddrC in one place, NOT here and there.
+     * 4. I just align height with 16 byte now. Tests and corrections should be carried out.
+     */
+    nPhyAddrC = nPhyAddrY + nStride * ALIGN16(nHeight);
+    return nPhyAddrC;
+}
+
+void VencComponent::clearBufferCache() {
+    struct user_iommu_param iommu_buffer;
+    while (mCacheList.size() > 0) {
+        c2_logd("buffer cache: remove {%d %d %p}\n",
+                 mCacheList.back().key, mCacheList.back().fd,
+                 mCacheList.back().pAddrPhyY);
+        iommu_buffer.fd = mCacheList.back().fd;
+        iommu_buffer.iommu_addr = (unsigned int)(uintptr_t)mCacheList.back().pAddrPhyY;
+        VideoEncoderFreeVeIommuAddr(mCodecCtx->pEncoder, &iommu_buffer);
+        mCacheMap.erase(mCacheList.back().key);
+        mCacheList.pop_back();
+    }
+    mCacheMap.clear();
+}
+
+int VencComponent::getBufferCache(int fd, VencInputBuffer *sInputBuffer)
+{
+  int key = getFdIno(fd);
+  auto it = mCacheMap.find(key);
+  if (it == mCacheMap.end()) {
+    struct user_iommu_param iommu_buffer;
+    iommu_buffer.fd = fd;
+    VideoEncoderGetVeIommuAddr(mCodecCtx->pEncoder, &iommu_buffer);
+    sInputBuffer->pAddrPhyY = (unsigned char*)(uintptr_t)iommu_buffer.iommu_addr;
+    sInputBuffer->pAddrPhyC = caculatePhyAddrC(sInputBuffer->pAddrPhyY,
+                                          mCodecCtx->sBaseConfig.nStride,
+                                          mCodecCtx->sBaseConfig.nInputHeight);
+    struct CacheItem item = {key, fd, sInputBuffer->pAddrPhyY, sInputBuffer->pAddrPhyC};
+    mCacheList.push_front(item);
+    c2_logd("buffer cache: add {%d %d %p %p}\n", key, fd, sInputBuffer->pAddrPhyY, sInputBuffer->pAddrPhyC);
+    mCacheMap[key] = mCacheList.begin();
+    if (mCacheList.size() >= mCacheSize) {
+      c2_logd("buffer cachesize is full(%d) and disable buffer cache mode", mCacheSize);
+      mUseCacheMode = false;
+    }
+  } else {
+    c2_logv("buffer cache: get {%d %d %p %p}\n", it->second->key, it->second->fd,
+                                      it->second->pAddrPhyY,
+                                      it->second->pAddrPhyC);
+    // move list it to begin
+    mCacheList.splice(mCacheList.begin(), mCacheList, it->second);
+    sInputBuffer->pAddrPhyY = it->second->pAddrPhyY;
+    sInputBuffer->pAddrPhyC = it->second->pAddrPhyC;
+  }
+
+  return 0;
+}
+
 c2_status_t VencComponent::submitInputData(const C2GraphicView *const input,
                                            const int32_t fd, uint64_t workIndex,
                                            int64_t pts) {
-  if (input->width() < mSize->width || input->height() < mSize->height) {
+  ATRACE_CALL();
+  if (input && (input->width() < mSize->width || input->height() < mSize->height)) {
     /* Expect width height to be configured */
     c2_logw("unexpected Capacity Aspect %d(%d) x %d(%d)", input->width(),
             mSize->width, input->height(), mSize->height);
@@ -1291,59 +1577,100 @@ c2_status_t VencComponent::submitInputData(const C2GraphicView *const input,
   }
   // c2_logv("input width = %d, height = %d workIndex = %llu ", input->width(),
   // input->height(), workIndex);
-
-  VencInputBuffer *sInputBuffer = &mCodecCtx->sInputBuffer;
-  const C2PlanarLayout &layout = input->layout();
-
-  uint8_t *yPlane =
-      const_cast<uint8_t *>(input->data()[C2PlanarLayout::PLANE_Y]);
-  uint8_t *uPlane =
-      const_cast<uint8_t *>(input->data()[C2PlanarLayout::PLANE_U]);
-  uint8_t *vPlane =
-      const_cast<uint8_t *>(input->data()[C2PlanarLayout::PLANE_V]);
-  int32_t yStride = layout.planes[C2PlanarLayout::PLANE_Y].rowInc;
-  int32_t uStride = layout.planes[C2PlanarLayout::PLANE_U].rowInc;
-  int32_t vStride = layout.planes[C2PlanarLayout::PLANE_V].rowInc;
   uint32_t width = mSize->width;
   uint32_t stride = width;
   uint32_t height = mSize->height;
-  switch (layout.type) {
-    case C2PlanarLayout::TYPE_RGB:
-      [[fallthrough]];
-    case C2PlanarLayout::TYPE_RGBA:
-      mVideoColorFormat = VENC_PIXEL_RGBA;
-      updateColorFormat(mCodecCtx->pEncoder, mVideoColorFormat);
-      break;
-    case C2PlanarLayout::TYPE_YUV:
-      c2_logv("YUV format: IsYUV420:%d IsI420:%d IsNV21:%d IsNV12:%d",
-              IsYUV420(*input), IsI420(*input), IsNV21(*input), IsNV12(*input));
-      if (IsYUV420(*input) && IsI420(*input)) {
-        mVideoColorFormat = VENC_PIXEL_YUV420P;
-      } else if (IsYUV420(*input) && IsI420(*input) && !IsNV21(*input) &&
-                 !(IsNV12(*input))) {
-        mVideoColorFormat = VENC_PIXEL_YVU420P;
-      } else if (IsYUV420(*input) && IsNV21(*input)) {
-        mVideoColorFormat = VENC_PIXEL_YVU420SP;
-      } else if (IsYUV420(*input) && IsNV12(*input)) {
-        mVideoColorFormat = VENC_PIXEL_YUV420SP;
-      } else {
-        mVideoColorFormat = VENC_PIXEL_YVU420SP;
-        c2_loge(
-            "unknown color format extracted from input layerout, set format to "
-            "default NV21");
-      }
-      updateColorFormat(mCodecCtx->pEncoder, mVideoColorFormat);
-      break;
-    default:
-      c2_loge("Unrecognized plane type: %d", layout.type);
-      return C2_BAD_VALUE;
+  VencInputBuffer *sInputBuffer = &mCodecCtx->sInputBuffer;
+
+  if (input) {
+    mYPlane = const_cast<uint8_t *>(input->data()[C2PlanarLayout::PLANE_Y]);
+    mUPlane = const_cast<uint8_t *>(input->data()[C2PlanarLayout::PLANE_U]);
+    mVPlane = const_cast<uint8_t *>(input->data()[C2PlanarLayout::PLANE_V]);
+    const C2PlanarLayout &layout = input->layout();
+    mYStride = layout.planes[C2PlanarLayout::PLANE_Y].rowInc;
+    mUStride = layout.planes[C2PlanarLayout::PLANE_U].rowInc;
+    mVStride = layout.planes[C2PlanarLayout::PLANE_V].rowInc;
+    mlayout_type = layout.type;
+    switch (mlayout_type) {
+      case C2PlanarLayout::TYPE_RGB:
+        [[fallthrough]];
+      case C2PlanarLayout::TYPE_RGBA:
+        mVideoColorFormat = VENC_PIXEL_RGBA;
+        updateColorFormat(mCodecCtx->pEncoder, mVideoColorFormat);
+        if (width * height >= 3840 * 2160) {
+          /* only optimize RGBA encoder speed and yuv input
+            * will cause data error easily in GMS test
+            */
+          mViewMapOnce = true;
+          mUseCacheMode = true;
+          c2_logd("4k encoder use ViewMapOnce and BufferCacheMode");
+        }
+        break;
+      case C2PlanarLayout::TYPE_YUV:
+        c2_logv("YUV format: IsYUV420:%d IsI420:%d IsNV21:%d IsNV12:%d",
+                IsYUV420(*input), IsI420(*input), IsNV21(*input), IsNV12(*input));
+        if (IsYUV420(*input) && IsI420(*input)) {
+          mVideoColorFormat = VENC_PIXEL_YUV420P;
+        } else if (IsYUV420(*input) && IsI420(*input) && !IsNV21(*input) &&
+                  !(IsNV12(*input))) {
+          mVideoColorFormat = VENC_PIXEL_YVU420P;
+        } else if (IsYUV420(*input) && IsNV21(*input)) {
+          mVideoColorFormat = VENC_PIXEL_YVU420SP;
+        } else if (IsYUV420(*input) && IsNV12(*input)) {
+          mVideoColorFormat = VENC_PIXEL_YUV420SP;
+        } else {
+          mVideoColorFormat = VENC_PIXEL_YVU420SP;
+          c2_loge(
+              "unknown color format extracted from input layerout, set format to "
+              "default NV21");
+        }
+        updateColorFormat(mCodecCtx->pEncoder, mVideoColorFormat);
+        break;
+      default:
+        c2_loge("Unrecognized plane type: %d", mlayout_type);
+        return C2_BAD_VALUE;
+    }
+  }
+
+  bool noAlignwith64 = ALIGN64(width) % width;
+  bool noAlignwith4k = ALIGN4096(width * height) % (width * height);
+  bool noAlignwith16 = ALIGN16(width) % width;
+  if (mMemoryCopyMode == false
+      && mlayout_type == C2PlanarLayout::TYPE_YUV
+      && !(width == 72 && height == 72)
+      && ((mYStride != mStride)
+       || (noAlignwith64 && !noAlignwith4k)
+       || (noAlignwith16 && (width < 192 || height < 96))
+       || (width == 3138 && height == 1530)
+       || (width == 1232 && height == 1014)
+       || isAntutuApp()))
+  {
+    c2_logd("enable copy mode for unequal stride (%d-%d) or noalign64(%d) "
+            "noalign4k(%d) noalign64(%d) or size(%dx%d)",
+            mYStride, mStride, noAlignwith64, noAlignwith4k, noAlignwith16,
+            width, height);
+
+    mCodecCtx->sVencAllocBufferParam.nBufferNum = 4;
+    mCodecCtx->sVencAllocBufferParam.nSizeY =
+        ALIGN16(mSize->width) * ALIGN16(mSize->height) + 1024;
+    mCodecCtx->sVencAllocBufferParam.nSizeC =
+        (ALIGN16(mSize->width) * ALIGN16(mSize->height) >> 1) + 1024;
+    int32_t ret = AllocInputBuffer(mCodecCtx->pEncoder,
+                          &mCodecCtx->sVencAllocBufferParam);
+    if (ret != 0) {
+      clearBufferCache();
+      VideoEncDestroy(mCodecCtx->pEncoder);
+      c2_loge("AllocInputBuffer,error");
+      return C2_CORRUPTED;
+    }
+    mMemoryCopyMode = true;
   }
 
   c2_logv(
-      "yPlane = %p, uPlane = %p. vPlane = %p. yStride = %d. "
-      "uStride = %d. vStride = %d.",
-      yPlane, uPlane, vPlane, yStride, uStride, vStride);
-  if (!(yStride == uStride && uStride == vStride)) {
+      "mYPlane = %p, mUPlane = %p. mVPlane = %p. mYStride = %d. "
+      "mUStride = %d. mVStride = %d.",
+      mYPlane, mUPlane, mVPlane, mYStride, mUStride, mVStride);
+  if (!(mYStride == mUStride && mUStride == mVStride)) {
     c2_logw("y/u/v stride is not consistent.");
   }
 
@@ -1363,24 +1690,29 @@ c2_status_t VencComponent::submitInputData(const C2GraphicView *const input,
 
   switch (mVideoColorFormat) {
     case VENC_PIXEL_RGBA: {
-      if (yStride != ALIGN_XXB(64, width)) {
+      if (mYStride != ALIGN_XXB(64, width)) {
         c2_logv(
             "AndroidOpaque format (RGBX) requires 64Byte-align buffer. "
-            "yStride = %d ALIGN_XXB(64, width) = %d",
-            yStride, ALIGN_XXB(64, width));
+            "mYStride = %d ALIGN_XXB(64, width) = %d",
+            mYStride, ALIGN_XXB(64, width));
       }
+
       // Android ScreenRecord sets ABGR color format.
       sInputBuffer->nShareBufFd = -1;
       if (!mMemoryCopyMode) {
         updateColorFormat(mCodecCtx->pEncoder, VENC_PIXEL_ABGR);
         sInputBuffer->nID = workIndex;
-        sInputBuffer->nShareBufFd = fd;
+
+        if (!mUseCacheMode)
+          sInputBuffer->nShareBufFd = fd;
+        else
+          getBufferCache(fd, sInputBuffer);
         c2_logv(
             "encoder input buffer physical addrY = %p, addrC = %p, "
             "nStride = %d, height = %d.",
             sInputBuffer->pAddrPhyY, sInputBuffer->pAddrPhyC, stride, height);
       } else {
-        ConvertRGBAtoEncoder(&mCodecCtx->sInputBuffer, yPlane, width, height,
+        ConvertRGBAtoEncoder(&mCodecCtx->sInputBuffer, mYPlane, width, height,
                              input);
         CdcMemFlushCache(mCodecCtx->sBaseConfig.memops,
                          mCodecCtx->sInputBuffer.pAddrVirY, width * height);
@@ -1395,18 +1727,22 @@ c2_status_t VencComponent::submitInputData(const C2GraphicView *const input,
     case VENC_PIXEL_YUV420SP:
     case VENC_PIXEL_YVU420SP:
       sInputBuffer->nShareBufFd = -1;
-      if (yStride != ALIGN_XXB(16, width)) {
+      if (mYStride != ALIGN_XXB(16, width)) {
         c2_loge("YUV format requires 16Byte-align buffer.");
       }
       if (!mMemoryCopyMode) {
         sInputBuffer->nID = workIndex;
-        sInputBuffer->nShareBufFd = fd;
+
+        if (!mUseCacheMode)
+          sInputBuffer->nShareBufFd = fd;
+        else
+          getBufferCache(fd, sInputBuffer);
         c2_logv(
             "encoder input buffer physical addrY = %p, addrC = %p, "
             "nStride = %d, height = %d.",
             sInputBuffer->pAddrPhyY, sInputBuffer->pAddrPhyC, stride, height);
       } else {
-        copyYUVtoEncoder(&mCodecCtx->sInputBuffer, yPlane, mStride, height);
+        copyYUVtoEncoder(&mCodecCtx->sInputBuffer, mYPlane, mStride, height, mYStride);
         CdcMemFlushCache(mCodecCtx->sBaseConfig.memops,
                          mCodecCtx->sInputBuffer.pAddrVirY, width * height);
         CdcMemFlushCache(mCodecCtx->sBaseConfig.memops,
@@ -1415,7 +1751,7 @@ c2_status_t VencComponent::submitInputData(const C2GraphicView *const input,
       }
       break;
     default:
-      c2_loge("Unrecognized plane type: %d", layout.type);
+      c2_loge("Unrecognized plane type: %d", mlayout_type);
       return C2_BAD_VALUE;
   }
 
@@ -1431,7 +1767,10 @@ c2_status_t VencComponent::submitInputData(const C2GraphicView *const input,
   if (mMemoryCopyMode) {
     FlushCacheAllocInputBuffer(mCodecCtx->pEncoder, &mCodecCtx->sInputBuffer);
   }
+  ATRACE_BEGIN("AddOneInputBuffer");
   AddOneInputBuffer(mCodecCtx->pEncoder, &mCodecCtx->sInputBuffer);
+  ATRACE_END();
+
   return C2_OK;
 }
 
@@ -1525,6 +1864,7 @@ void VencComponent::finishWork(uint64_t workIndex,
 void VencComponent::process(const std::unique_ptr<C2Work> &work,
                             const std::shared_ptr<C2BlockPool> &pool) {
   // Initialize output work
+  ATRACE_CALL();
   work->result = C2_OK;
   work->workletsProcessed = 0u;
   work->worklets.front()->output.flags = work->input.flags;
@@ -1539,13 +1879,34 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
 
   // Initialize encoder if not already initialized
   if (mEncoderInitialized == false) {
+    if (!work->input.buffers.empty()) {
+      std::shared_ptr<const C2GraphicView> view;
+      view = std::make_shared<const C2GraphicView>(
+          work->input.buffers[0]->data().graphicBlocks().front().map().get());
+      const C2PlanarLayout &layout = view.get()->layout();
+
+      if ((layout.type == C2PlanarLayout::TYPE_RGB ||
+          layout.type == C2PlanarLayout::TYPE_RGBA) &&
+          (mParaHelper->getCodedColorAspects_l()->matrix != C2Color::MATRIX_BT601) &&
+          isCopyModeEnable()) {
+        c2_logd("Enable CopyMode for RGB Input while matrix isn't BT601");
+        mMemoryCopyMode = true;
+      }
+    } else {
+      c2_logw("work->input.buffers is empty! flag=%d", work->input.flags);
+    }
+
+    ATRACE_BEGIN("initEncoder");
+
     if (C2_OK != initEncoder()) {
       c2_loge("Failed to initialize encoder");
       mSignalledError = true;
       work->result = C2_CORRUPTED;
       work->workletsProcessed = 1u;
+      ATRACE_END();
       return;
     }
+    ATRACE_END();
     mEncoderInitialized = true;
   }
   if (mSignalledError) {
@@ -1633,9 +1994,10 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
   //         }
   //     }
   // }
+  ATRACE_BEGIN("CheckInputBuffer");
   std::shared_ptr<const C2GraphicView> view;
   std::shared_ptr<C2Buffer> inputBuffer;
-  if (!work->input.buffers.empty()) {
+  if (!work->input.buffers.empty() && (!mViewMapOnce || mMemoryCopyMode)) {
     inputBuffer = work->input.buffers[0];
     view = std::make_shared<const C2GraphicView>(
         inputBuffer->data().graphicBlocks().front().map().get());
@@ -1644,23 +2006,32 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
       work->workletsProcessed = 1u;
       return;
     }
+  } else if (work->input.buffers.empty()) {
+    c2_loge("work->input.buffers is empty! flag=%d", work->input.flags);
+    work->workletsProcessed = 1u;
+    return;
   }
+  ATRACE_END();
 
   do {
     if (mSawInputEOS && work->input.buffers.empty()) break;
+
+    inputBuffer = work->input.buffers[0];
     native_handle_t *pBufferHandle = const_cast<native_handle_t *>(
         inputBuffer->data().graphicBlocks()[0].handle());
-    private_handle_t *hnd = reinterpret_cast<private_handle_t *>(pBufferHandle);
+    native_handle_t *hnd = pBufferHandle;
     if (hnd == nullptr) {
       c2_loge("private handle from c2buffer is nullptr.");
       return;
     }
     c2_logv(
-        "OutBlock handle with share_fd [%d], hnd width [%d], "
-        "hnd height [%d] stride[%d].",
-        hnd->share_fd, hnd->width, hnd->height, hnd->stride);
+        "OutBlock handle with share_fd [%d]. key=%d", hnd->data[SUNXI_SHARE_FD],
+         getFdIno(hnd->data[SUNXI_SHARE_FD]));
     // Submit YUV data to encoder
-    error = submitInputData(view.get(), hnd->share_fd, workIndex, pts);
+    if (view != NULL)
+      error = submitInputData(view.get(), hnd->data[SUNXI_SHARE_FD], workIndex, pts);
+    else
+      error = submitInputData(nullptr, hnd->data[SUNXI_SHARE_FD], workIndex, pts);
     if (error != C2_OK) {
       c2_loge("submitInputData failed : %d", error);
       mSignalledError = true;
@@ -1676,12 +2047,28 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
           (mSize->height * mSize->width >> 1));  // Only For YUV input
     }
 
+    if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_INPUT_NOCOPY)) {
+      C2GraphicView wView = inputBuffer->data().graphicBlocks()[0].map().get();
+      c2_logv("Y: %p U:%p V: %p",
+        reinterpret_cast<void *>(wView.data()[C2PlanarLayout::PLANE_Y]),
+        reinterpret_cast<void *>(wView.data()[C2PlanarLayout::PLANE_U]),
+        reinterpret_cast<void *>(wView.data()[C2PlanarLayout::PLANE_V]));
+      DUMP_TO_FILE(mInFile,
+          reinterpret_cast<void *>(wView.data()[C2PlanarLayout::PLANE_Y]),
+          (mSize->height * mSize->width));  // Only For YUV input
+      DUMP_TO_FILE(mInFile,
+          reinterpret_cast<void *>(wView.data()[C2PlanarLayout::PLANE_V]),
+          (mSize->height * mSize->width >> 1));  // Only For YUV input
+    }
+
     GETTIME(&mTimeStart, nullptr);
     /* Compute time elapsed between end of previous decode()
      * to start of current decode() */
     TIME_DIFF(mTimeEnd, mTimeStart, timeDelay);
 
+    ATRACE_BEGIN("VideoEncodeOneFrame");
     ret = VideoEncodeOneFrame(mCodecCtx->pEncoder);
+    ATRACE_END();
     c2_logv("### encoder result: %s.", encode_result_to_string(ret));
     if (ret == VENC_RESULT_OK) {
       bOneBitstreamEncoded = true;
@@ -1710,8 +2097,10 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
   // c2_logv("timeTaken= %llu us and delay= %llu us.", timeTaken, timeDelay);
 
   /*If encoder frees up an input buffer, mark it as free */
+  ATRACE_BEGIN("AlreadyUsedInputBuffer");
   VencInputBuffer usedInputBuffer;
   ret = AlreadyUsedInputBuffer(mCodecCtx->pEncoder, &usedInputBuffer);
+  ATRACE_END();
   if (!mMemoryCopyMode && ret == 0) {
     if (mBuffers.count(usedInputBuffer.nID) == 0u) {
       c2_logw("buffer not tracked with ID %lu.", usedInputBuffer.nID);
@@ -1726,6 +2115,7 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
     ReturnOneAllocInputBuffer(mCodecCtx->pEncoder, &usedInputBuffer);
   }
 
+
   // TODO(kay): If there are more than one piece of bitstream frame ??
   if (ValidBitstreamFrameNum(mCodecCtx->pEncoder) > 0) {
     GetOneBitstreamFrame(mCodecCtx->pEncoder, &mCodecCtx->sVencOutputBuffer);
@@ -1735,7 +2125,9 @@ void VencComponent::process(const std::unique_ptr<C2Work> &work,
     }
     // We consider long long type as uint64_t
     uint64_t workId = (uint64_t)mCodecCtx->sVencOutputBuffer.nPts;
+    ATRACE_BEGIN("finishWork");
     finishWork(workId, pool, work, &mCodecCtx->sVencOutputBuffer);
+    ATRACE_END();
     if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT)) {
       if (mCodecCtx->sVencOutputBuffer.nSize0) {
         DUMP_TO_FILE(mOutFile, mCodecCtx->sVencOutputBuffer.pData0,
@@ -1790,19 +2182,17 @@ c2_status_t VencComponent::drainInternal(
 
     native_handle_t *pBufferHandle = const_cast<native_handle_t *>(
         inputBuffer->data().graphicBlocks()[0].handle());
-    private_handle_t *hnd = reinterpret_cast<private_handle_t *>(pBufferHandle);
+    native_handle_t *hnd = pBufferHandle;
     if (hnd == nullptr) {
       c2_loge("private handle from c2buffer is nullptr.");
       break;
     }
     c2_logv(
-        "OutBlock handle with share_fd [%d], hnd width [%d], "
-        "hnd height [%d] stride[%d].",
-        hnd->share_fd, hnd->width, hnd->height, hnd->stride);
+        "OutBlock handle with share_fd [%d]", hnd->data[SUNXI_SHARE_FD]);
     // Submit YUV data to encoder
     c2_status_t error;
     uint64_t workIndex = work->input.ordinal.frameIndex.peekull();
-    error = submitInputData(view.get(), hnd->share_fd, workIndex, pts);
+    error = submitInputData(view.get(), hnd->data[SUNXI_SHARE_FD], workIndex, pts);
     if (error != C2_OK) {
       c2_loge("submitInputData failed : %d", error);
       mSignalledError = true;

@@ -111,8 +111,8 @@ class AvcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         DefineParam(mParaHelper->mSize, C2_PARAMKEY_PICTURE_SIZE)
             .withDefault(new C2StreamPictureSizeInfo::input(0u, 320, 240))
             .withFields({
-                C2F(mParaHelper->mSize, width).inRange(2, 2560, 2),
-                C2F(mParaHelper->mSize, height).inRange(2, 2560, 2),
+                C2F(mParaHelper->mSize, width).inRange(2, 3840, 2),
+                C2F(mParaHelper->mSize, height).inRange(2, 3840, 2),
             })
             .withSetter(SizeSetter)
             .build());
@@ -136,7 +136,7 @@ class AvcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
 
     addParameter(
         DefineParam(mParaHelper->mFrameRate, C2_PARAMKEY_FRAME_RATE)
-            .withDefault(new C2StreamFrameRateInfo::output(0u, 30.))
+            .withDefault(new C2StreamFrameRateInfo::output(0u, 1.))
             .withFields({C2F(mParaHelper->mFrameRate, value).greaterThan(0.)})
             .withSetter(Setter<decltype(
                             *mParaHelper->mFrameRate)>::StrictValueWithNoDeps)
@@ -367,7 +367,11 @@ class AvcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     // By default needsUpdate = false in case the supplied level does meet
     // the requirements. For Level 1b, we want to update the level anyway,
     // so we set it to true in that case.
-    bool needsUpdate = (me.v.level == LEVEL_AVC_1B);
+    bool needsUpdate = false;
+    if (me.v.level == LEVEL_AVC_1B || !me.F(me.v.level).supportsAtAll(me.v.level)) {
+        needsUpdate = true;
+    }
+
     for (const LevelLimits &limit : kLimits) {
       if (mbs <= limit.mbs && mbsPerSec <= limit.mbsPerSec &&
           bitrate.v.value <= limit.bitrate) {
@@ -375,9 +379,9 @@ class AvcEncComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
         // we haven't seen the supplied level yet, that means we don't
         // need the update.
         if (needsUpdate) {
-          // c2_logd("Given level %x does not cover current configuration: "
-          //    "adjusting to %x", me.v.level, limit.level);
-          // me.set().level = limit.level;
+          c2_logd("Given level %x does not cover current configuration: "
+              "adjusting to %x", me.v.level, limit.level);
+          me.set().level = limit.level;
         }
         found = true;
         break;

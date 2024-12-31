@@ -10,6 +10,12 @@ cc_binary {
         "service.cpp",
     ],
 
+    include_dirs : [],
+
+    header_libs: [
+		"libcedarc_headers",
+    ],
+
     cflags: [
         "-Wall",
         "-Werror",
@@ -30,9 +36,4 @@ cc_binary {
     static_libs: [
         "libaidlcommonsupport",
     ],
-
-    header_libs: [
-        "libcedarc_headers",
-    ],
-
 }

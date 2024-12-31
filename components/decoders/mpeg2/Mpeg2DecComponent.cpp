@@ -305,7 +305,7 @@ Mpeg2DecComponent::Mpeg2DecComponent(const char *name, c2_node_id_t id,
     : HwC2Component(
           std::make_shared<HwC2Interface<IntfImpl>>(name, id, intfImpl)),
       mIntf(intfImpl) {
-  mCodec = std::make_unique<VdecComponent>(name, mIntf->mParaHelper);
+  mCodec = std::make_unique<VdecComponent>(name, id, mIntf->mParaHelper);
   mCodec->setWorkHandlerCb(std::bind(&Mpeg2DecComponent::handleWorkCb2, this,
                                      std::placeholders::_1));
   mCodec->setIntf(mIntf);
@@ -327,6 +327,7 @@ c2_status_t Mpeg2DecComponent::onFlush_sm() { return mCodec->onFlush_sm(); }
 
 void Mpeg2DecComponent::process(const std::unique_ptr<C2Work> &work,
                                 const std::shared_ptr<C2BlockPool> &pool) {
+  mCodec->setRuningComp(shared_from_this());
   mCodec->process(work, pool);
 }
 
