@@ -14,16 +14,30 @@ namespace android {
 
 #define ALIGN(x, a) (((x) + (a)-1L) & ~((a)-1L))
 
-G2dWrapper::G2dWrapper() {
-    if ((mG2dFd = open("/dev/g2d", O_RDWR)) == -1) {
-        ALOGE("open g2d device fail!\n");
+G2dWrapper::G2dWrapper(int device) {
+    mDevice = device;
+    if (mDevice == 1) {
+        if (mScaler == nullptr) {
+            mScaler = new Scaler2D();
+        }
+    } else {
+        if ((mG2dFd = open("/dev/g2d", O_RDWR)) == -1) {
+            ALOGE("open g2d device fail!\n");
+        }
     }
 }
 
 G2dWrapper::~G2dWrapper() {
-    if (mG2dFd > 0) {
-        close(mG2dFd);
-        mG2dFd = -1;
+    if (mDevice == 1) {
+        if (mScaler) {
+            delete mScaler;
+            mScaler = nullptr;
+        }
+    } else {
+        if (mG2dFd > 0) {
+            close(mG2dFd);
+            mG2dFd = -1;
+        }
     }
 }
 
@@ -46,9 +60,17 @@ static inline void unmap_dmabuf(void* vaddr, int size)
 }
 
 int G2dWrapper::demo(const PostProcess::Input& in, const PostProcess::Output& out, int fd_in, int fd_out) {
-    if (mG2dFd == -1) {
-        return -1;
+    if (mDevice == 1) {
+        if (!mScaler) {
+            ALOGE("GPU scaler not initialize\n");
+            return -1;
+        }
+    } else {
+        if (mG2dFd == -1) {
+            return -1;
+        }
     }
+
     int src_width = width(in.crop);
     int src_height = height(in.crop);
     int src_width_align = in.width;
@@ -78,6 +100,12 @@ int G2dWrapper::demo(const PostProcess::Input& in, const PostProcess::Output& ou
     }
     unmap_dmabuf(buf, size);
     usleep(6000);
+    if (mDevice == 1) {
+        if (mScaler) {
+            return mScaler->renderPlannerYUVChannel(fd_in, src_width_align, src_height_align, in.format, fd_out, dst_width_align, dst_height_align, HAL_PIXEL_FORMAT_YV12,
+                    in.crop.left, in.crop.top, in.crop.left + inWidth, in.crop.bottom, dst_width * inWidth / src_width, dst_height, COLOR_CHANNEL_Y);
+        }
+    }
 
     g2d_blt_h blit;
     memset(&blit, 0, sizeof(g2d_blt_h));
@@ -114,9 +142,17 @@ int G2dWrapper::demo(const PostProcess::Input& in, const PostProcess::Output& ou
 }
 
 int G2dWrapper::demo2(const PostProcess::Input& in, const PostProcess::Output& out, int fd_in, int fd_out) {
-    if (mG2dFd == -1) {
-        return -1;
+    if (mDevice == 1) {
+        if (!mScaler) {
+            ALOGE("GPU scaler not initialize\n");
+            return -1;
+        }
+    } else {
+        if (mG2dFd == -1) {
+            return -1;
+        }
     }
+
     int src_width = width(in.crop);
     int src_height = height(in.crop);
     int src_width_align = in.width;
@@ -128,6 +164,13 @@ int G2dWrapper::demo2(const PostProcess::Input& in, const PostProcess::Output& o
 
     int inWidth = src_width / 2; // every interval change ont pixel
     ALOGV("g2d scale (%dx%d -> %dx%d).\n", src_width, src_height, dst_width, dst_height);
+
+    if (mDevice == 1) {
+        if (mScaler) {
+            return mScaler->renderPlannerYUVChannel(fd_in, src_width_align, src_height_align, in.format, fd_out, dst_width_align, dst_height_align, HAL_PIXEL_FORMAT_YV12,
+                    in.crop.left + inWidth, in.crop.top, in.crop.right, in.crop.bottom, dst_width * inWidth / src_width, dst_height, COLOR_CHANNEL_Y | COLOR_CHANNEL_U | COLOR_CHANNEL_V);
+        }
+    }
 
     g2d_blt_h blit;
     memset(&blit, 0, sizeof(g2d_blt_h));
@@ -165,6 +208,15 @@ int G2dWrapper::demo2(const PostProcess::Input& in, const PostProcess::Output& o
 }
 
 int G2dWrapper::scaleUv(const PostProcess::Input& in, const PostProcess::Output& out, int fd_in, int fd_out) {
+    if (mDevice == 1) {
+        if (mScaler) {
+            return mScaler->renderPlannerYUVChannel(fd_in, in.width, in.height, in.format, fd_out, out.width_align, out.height_align, HAL_PIXEL_FORMAT_YV12,
+                    in.crop.left, in.crop.top, in.crop.right, in.crop.bottom, out.width_align, out.height_align, COLOR_CHANNEL_U | COLOR_CHANNEL_V);
+        } else {
+            ALOGE("GPU scaler not initialize\n");
+            return -1;
+        }
+    }
     if (mG2dFd == -1) {
         return -1;
     }

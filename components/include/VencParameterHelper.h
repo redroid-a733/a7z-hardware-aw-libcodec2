@@ -114,6 +114,7 @@ class VencParameterHelper {
         {LEVEL_AVC_2_1, 21}, {LEVEL_AVC_2_2, 22}, {LEVEL_AVC_3, 30},
         {LEVEL_AVC_3_1, 31}, {LEVEL_AVC_3_2, 32}, {LEVEL_AVC_4, 40},
         {LEVEL_AVC_4_1, 41}, {LEVEL_AVC_4_2, 42}, {LEVEL_AVC_5, 50},
+        {LEVEL_AVC_5_1, 51}, {LEVEL_AVC_5_2, 52},
     };
     for (const Level &level : levels) {
       if (mProfileLevel->level == level.c2Level) {

@@ -87,7 +87,7 @@ class HevcDecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     addParameter(
         DefineParam(mParaHelper->mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
             .withDefault(
-                new C2StreamMaxPictureSizeTuning::output(0u, 1920, 1080))
+                new C2StreamMaxPictureSizeTuning::output(0u, 4080, 4080))
             .withFields({
                 C2F(mParaHelper->mSize, width).inRange(2, 4080, 2),
                 C2F(mParaHelper->mSize, height).inRange(2, 4080, 2),
@@ -119,16 +119,6 @@ class HevcDecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
                                      C2Config::LEVEL_HEVC_HIGH_5_1,
                                      C2Config::LEVEL_HEVC_HIGH_5_2})})
             .withSetter(ProfileLevelSetter, mParaHelper->mSize)
-            .build());
-
-    addParameter(
-        DefineParam(mParaHelper->mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
-            .withDefault(new C2StreamMaxPictureSizeTuning::output(0u, 320, 240))
-            .withFields({
-                C2F(mParaHelper->mSize, width).inRange(2, 4096, 2),
-                C2F(mParaHelper->mSize, height).inRange(2, 4096, 2),
-            })
-            .withSetter(MaxPictureSizeSetter, mParaHelper->mSize)
             .build());
 
     addParameter(DefineParam(mParaHelper->mMaxInputSize,

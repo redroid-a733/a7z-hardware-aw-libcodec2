@@ -46,14 +46,14 @@ func globalDefaults(ctx android.BaseContext) ([]string) {
     switch board {
         case "jupiter":
             cppflags = append(cppflags,"-DCONF_VP9_DEC=2")
-            fmt.Println("use aw hw vp9!")
+            cppflags = append(cppflags, "-DBUFFER_CACHESIZE=20")
             hwvp9 = true
             hevcenc = true
             disablehdr = true
             hwvp9_yv12 = true
-            cppflags = append(cppflags, "-DBUFFER_CACHESIZE=20")
 
         case "saturn":
+            cppflags = append(cppflags, "-DSR1080_DISP2160")
             hwvp9 = true
             di300 = true
 

@@ -61,6 +61,7 @@ typedef ion_user_handle_t ion_handle_abstract_t;
 #endif
 
 static const char *C2SRPROCESS_PROP = "vendor.display.codec2_aisr_process";
+//static const char *C2SRDEMOMODE_DISABLE = "vendor.display.aisr_disable_demo_mode";
 
 #define EOS_COUNTS_LIMIT 100
 
@@ -230,11 +231,15 @@ static int freeVirAddrOfMetadataBuffer(int virsize, void* viraddress)
     return 0;
 }
 
-static bool isFileAppRunning() {
+static bool isTargetApp(const char *string) {
+  bool ret = false;
   char propValue_topapp[PROPERTY_VALUE_MAX];
   property_get("vendor.codec2.top_app", propValue_topapp, "0");
-  ALOGV("vendor.codec2.top_app = %s", propValue_topapp);
-  return !strcmp(propValue_topapp, "com.google.android.apps.nbu.files");
+  if (strstr(propValue_topapp, string) != NULL) {
+    ret = true;
+    ALOGV("Is Target App %s", propValue_topapp);
+  }
+  return ret;
 }
 
 static bool isGmsTestcase(const char *string) {
@@ -298,12 +303,12 @@ static bool get_aisr_whitelist(const char *app_string) {
   cp = strtok(line, "\n");
   while(cp != NULL){
     if (strstr(app_string, cp) != NULL) {
-      ALOGD("find %s in aisr_whitelist", app_string);
+      ALOGV("find %s in aisr_whitelist", app_string);
       return true;
     }
     cp = strtok(NULL, "\n");
   }
-  ALOGD("Can't find %s in aisr_whitelist", app_string);
+  ALOGV("Can't find %s in aisr_whitelist", app_string);
 
   return false;
 }
@@ -416,7 +421,11 @@ VdecComponent::VdecComponent(const char *name, c2_node_id_t id,
   mDecoder.mHadGetVideoFbmBufInfo = false;
   mDecoder.mNeedPresetBuffers = false;
   mAisr.mSupportAISRFlag = false;
-  mAisr.mAISRInitFlag = false;
+  mAisr.mAsyncInit = false;
+  mAisr.mAISRInitFlag = AISRINIT_NOINIT;
+  mAisr.mAISRInfoClose = false;
+  mAisr.mThreadPool = new ThreadPool(2);
+  memset(mAisr.mThreadName, 0 , sizeof(mAisr.mThreadName));
   property_set(C2SRPROCESS_PROP, "false");
   getVideoCodecFormat(name, &mCodecFormat);
   mDebug = std::make_shared<C2DebugHelper>();
@@ -1157,6 +1166,16 @@ c2_status_t VdecComponent::onFlush_sm() {
 #ifdef CONF_DI_300_SUPPORT
   resetDi();
 #endif
+
+  if (mAisr.mPostProcess) {
+    if (!mAisr.mAISRInfoClose && !isTargetApp(mAisr.mThreadName)) {
+      mAisr.mPostProcess->notifyAisrInfoClose();
+      mAisr.mAISRInfoClose = true;
+    } else if (mAisr.mAISRInfoClose && isTargetApp(mAisr.mThreadName)) {
+      mAisr.mPostProcess->notifyAisrInfoShow();
+    }
+  }
+
   {
     Mutexed<std::list<IndexWithTime>>::Locked queue(mSubmitInputIndexQueue);
     IndexWithTime input;
@@ -1376,6 +1395,7 @@ c2_status_t VdecComponent::createDecoder() {
 }
 
 void VdecComponent::destoryAisr() {
+  std::lock_guard<std::mutex> lock(mAisr.mC2SRLock);
   if (mAisr.mSupportAISRFlag) {
     if (mAisr.mPostProcess) {
       mAisr.mPostProcess->terminated();
@@ -1383,7 +1403,9 @@ void VdecComponent::destoryAisr() {
     }
 
     mAisr.mSupportAISRFlag = false;
-    mAisr.mAISRInitFlag = false;
+    mAisr.mAISRInfoClose = false;
+    mAisr.mAISRInitFlag = AISRINIT_NOINIT;
+    mAisr.mAsyncInit = false;
     property_set(C2SRPROCESS_PROP, "false");
   }
 }
@@ -1504,8 +1526,6 @@ c2_status_t VdecComponent::initDecoder() {
             (mCodecFormat == VIDEO_CODEC_FORMAT_VP9) ? "VP9" :"VP8");
     }
   }
-  mDecoder.mVideoStreamInfo.nWidth = width;
-  mDecoder.mVideoStreamInfo.nHeight = height;
   if (atoi(propValue_vp9scaledown) == 1 && atoi(propValue_afbc) == 1) {
     c2_logd("need to enable EmptyWorkSend");
     mEmptyWorkSend = true;
@@ -1829,44 +1849,54 @@ c2_status_t VdecComponent::drainInternal(
       c2_logd("mFlushFlag is set true!");
       return C2_OK;
     }
-    VideoPicture *pVideoPicture = RequestPicture(mDecoder.pVideoDec, 0);
-    if (nullptr == pVideoPicture) {
-      c2_loge(
-          "fail to RequestPicture while "
-          "its ValidPictureNum is NOT zero.");
-      usleep(1 * 1000);
-      return C2_OK;
-    }
-    c2_logd("RequestPicture pts = %" PRId64 "", pVideoPicture->nPts);
-    if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT)) {
-      int dumpLen = 0;
-      if (pVideoPicture->b10BitPicFlag == 1)
-          dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3;
-      else
-          dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3 / 2;
-      DUMP_TO_FILE(mOutFile, pVideoPicture->pData0, dumpLen);
-    }
 
-    if (!mDi.mDeinterlaceFlag) {
-      std::shared_ptr<C2GraphicBlock> nOutBlock = nullptr;
-      transformVideoPictureToOutBlock(&mDecoder.mHoldingOutBlocks, pVideoPicture,
-                                      &nOutBlock);
-      if (nOutBlock == nullptr) {
-        c2_logw("fail to transformVideoPictureToOutBlock");
+    // C2SR call RequestPicture in processAndCloneSendWithAisr
+    if (mAisr.mAISRInitFlag == AISRINIT_INITOK) {
+      bool ret = processAndCloneSendWithAisr();
+      if (!ret)
+        c2_loge("processAndCloneSendWithAisr in drainInternal fail");
+      else
+        c2_logd("aisr way processAndCloneSendWithAisr done");
+    } else {
+      VideoPicture *pVideoPicture = RequestPicture(mDecoder.pVideoDec, 0);
+      if (nullptr == pVideoPicture) {
+        c2_loge(
+            "fail to RequestPicture while "
+            "its ValidPictureNum is NOT zero.");
+        usleep(1 * 1000);
         return C2_OK;
       }
-      c2_status_t ret =
-          cloneAndSend(nOutBlock, pVideoPicture, 0);
-      if (ret != C2_OK) {
-        c2_loge("cloneAndSend failed with last frame");
+      c2_logd("RequestPicture pts = %" PRId64 "", pVideoPicture->nPts);
+      if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT)) {
+        int dumpLen = 0;
+        if (pVideoPicture->b10BitPicFlag == 1)
+            dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3;
+        else
+            dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3 / 2;
+        DUMP_TO_FILE(mOutFile, pVideoPicture->pData0, dumpLen);
       }
-    } else {
-#ifdef CONF_DI_300_SUPPORT
-      if (mDecoder.mBufferInfo.mProgressiveFlag == 1)
-        processProgressivePictureDi300(&pVideoPicture);
-      else
-        processInterlacedPictureDi300(pVideoPicture);
-#endif
+
+      if (!mDi.mDeinterlaceFlag) {
+        std::shared_ptr<C2GraphicBlock> nOutBlock = nullptr;
+        transformVideoPictureToOutBlock(&mDecoder.mHoldingOutBlocks, pVideoPicture,
+                                        &nOutBlock);
+        if (nOutBlock == nullptr) {
+          c2_logw("fail to transformVideoPictureToOutBlock");
+          return C2_OK;
+        }
+        c2_status_t ret = cloneAndSend(nOutBlock, pVideoPicture, 0);
+        if (ret != C2_OK) {
+          c2_loge("cloneAndSend failed with last frame");
+        }
+        c2_logd("normal way cloneAndSend done");
+      } else {
+  #ifdef CONF_DI_300_SUPPORT
+        if (mDecoder.mBufferInfo.mProgressiveFlag == 1)
+          processProgressivePictureDi300(&pVideoPicture);
+        else
+          processInterlacedPictureDi300(pVideoPicture);
+  #endif
+      }
     }
 
     {
@@ -1907,8 +1937,6 @@ c2_status_t VdecComponent::drainInternal(
     }
 
     mSendOutEosFlag = true;
-    c2_logd("now exit, pts %" PRId64 " ! valid_picture_num = %d",
-            pVideoPicture->nPts, ValidPictureNum(mDecoder.pVideoDec, 0));
   } else {
     if (++mEosCountDown > EOS_COUNTS_LIMIT) {
       std::unique_ptr<C2Work> work(new C2Work);
@@ -1923,6 +1951,7 @@ c2_status_t VdecComponent::drainInternal(
       c2_logd("send eos back for mEosCountDown reach %d", mEosCountDown);
     }
   }
+
   return C2_OK;
 }
 
@@ -2019,19 +2048,34 @@ bool VdecComponent::enableAiSrFlag()
 {
 #ifdef CONF_SUPPORT_AISR
   char propValue_disable_aisr[PROPERTY_VALUE_MAX];
-  property_get("vendor.codec2.disable.aisr", propValue_disable_aisr, "0");
+  int pixel_size = 1280 * 736;
+#ifdef SR1080_DISP2160
+  pixel_size = 1920 * 1088;
+#endif
+  property_get("vendor.codec2.disable.aisr", propValue_disable_aisr, "1");
   if (!mIsSecureVideoFlag
       && strcmp(propValue_disable_aisr, "1")
       && isNeedAisrApp()
       && !mDecoder.mBufferInfo.mAfbcModeFlag
       && mDecoder.mVConfig.eOutputPixelFormat == PIXEL_FORMAT_YV12
       && mDecoder.mBufferInfo.mProgressiveFlag
-      && ((mWidth * mHeight) <= 1280 * 736))
+      && ((mWidth * mHeight) <= pixel_size))
     return true;
   else
     return false;
 #else
   return false;
+#endif
+}
+
+bool VdecComponent::disableAiSrFlag()
+{
+#ifdef CONF_SUPPORT_AISR
+  char propValue_disable_aisr[PROPERTY_VALUE_MAX];
+  property_get("vendor.codec2.disable.aisr", propValue_disable_aisr, "1");
+  return !(strcmp(propValue_disable_aisr, "1"));
+#else
+  return true;
 #endif
 }
 
@@ -2046,14 +2090,25 @@ bool VdecComponent::initAisr(VideoPicture *pVideoPicture)
       mAisr.input.format = mDecoder.mVConfig.eOutputPixelFormat;
       mAisr.input.width = mWidth;//realwidth align with 32 (VE required)
       mAisr.input.height = mHeight;//realheight align with 32 (VE required)
+
+      GENERATE_VDEC_SR_OUTPUT_FILE_NAMES(mWidth, mHeight);
+      c2_logd("mSROutFile path:%s", mOutFile);
+      if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUTAISR)) {
+          CREATE_DUMP_FILE(mSROutFile);
+      }
+
       mAisr.input.crop.top = pVideoPicture->nTopOffset;
       mAisr.input.crop.bottom = pVideoPicture->nBottomOffset;//realheight
       mAisr.input.crop.left = pVideoPicture->nLeftOffset;
       mAisr.input.crop.right = pVideoPicture->nRightOffset;//realwidth
       mAisr.input.displayFrame.top = 0;
-      mAisr.input.displayFrame.bottom = 2000;
       mAisr.input.displayFrame.left = 0;
+      mAisr.input.displayFrame.bottom = 2000;
       mAisr.input.displayFrame.right = 1200;
+#ifdef SR1080_DISP2160
+      mAisr.input.displayFrame.bottom = 3840;
+      mAisr.input.displayFrame.right = 2160;
+#endif
       capble_ret = mAisr.mPostProcess->capable(mAisr.input, mAisr.output);
       if (capble_ret) {
         c2_logd("Aisr capable success");
@@ -2078,7 +2133,6 @@ bool VdecComponent::initAisr(VideoPicture *pVideoPicture)
             work->worklets.front()->output.configUpdate.push_back(
                 C2Param::Copy(outputDelay));
             mWorkHandlerCb(std::move(work));
-            mAisr.mPostProcess->fetchGBtime = 0;
             return true;
           } else {
             c2_loge(
@@ -2107,10 +2161,10 @@ bool VdecComponent::initAisr(VideoPicture *pVideoPicture)
   return false;
 }
 
-bool VdecComponent::processAndCloneSendWithAisr(VideoPicture *pVideoPicture)
+bool VdecComponent::processAndCloneSendWithAisr()
 {
   c2_status_t ret;
-  ret = fetchC2BuffersProcessAiSr(pVideoPicture, mAisr.input, mAisr.output);
+  ret = fetchC2BuffersProcessAiSr(mAisr.input, mAisr.output);
   if(ret == C2_BAD_VALUE) {
       c2_logw("client or bufferqueue maybe died. we need to release component!");
       mSignalledError = true;
@@ -2125,7 +2179,7 @@ bool VdecComponent::processAndCloneSendWithAisr(VideoPicture *pVideoPicture)
 }
 
 c2_status_t VdecComponent::fetchC2BuffersProcessAiSr(
-    VideoPicture *pPicture, PostProcess::Input& in, PostProcess::Output& out) {
+    PostProcess::Input& in, PostProcess::Output& out) {
   uint32_t format = getHalPixelFormat(mDecoder.mVConfig.eOutputPixelFormat);
   uint64_t grallocUsage =
       GRALLOC_USAGE_HW_VIDEO_ENCODER | GRALLOC_USAGE_SW_READ_OFTEN;
@@ -2135,15 +2189,22 @@ c2_status_t VdecComponent::fetchC2BuffersProcessAiSr(
   c2_status_t err = mPool->fetchGraphicBlock(out.width_align, out.height_align,
                                              format, usage, &nOutBlock);
   if(err != C2_OK) {
-    c2_loge("fetchGraphicBlock for AISRProcess failed with status %d", err);
-    if (mAisr.mPostProcess->fetchGBtime >= 0) {
-      mAisr.mPostProcess->fetchGBtime++;
-      if (mAisr.mPostProcess->fetchGBtime > 5) {
-        mAisr.mPostProcess->notifyAisrInfoClose();
-        mAisr.mPostProcess->fetchGBtime = -1;
-      }
+    if (!fetchGBResults.empty() && err != fetchGBResults.rbegin()->first)
+      fetchGBResults.clear();
+
+    if (fetchGBResults[err] == 0 || fetchGBResults[err] % 30 == 0) {
+      c2_logd("fetchGraphicBlock for AISRProcess failed with status %d with %" PRId64 "times",
+              err, fetchGBResults[err]);
     }
+    fetchGBResults[err]++;
     return err;
+  }
+
+  VideoPicture *pPicture = RequestPicture(mDecoder.pVideoDec, 0);
+  if (nullptr == pPicture) {
+    c2_loge(
+        "RequestPicture while its ValidPictureNum is NOT zero.");
+    return C2_CANCELED;
   }
 
   native_handle_t *pBufferHandle = const_cast<native_handle_t *>(nOutBlock->handle());
@@ -2164,7 +2225,19 @@ c2_status_t VdecComponent::fetchC2BuffersProcessAiSr(
   std::shared_ptr<C2Buffer> buffer = createGraphicBuffer(std::move(nOutBlock),
                       C2Rect(realWidth, realHeight).at(leftOffset, topOffset));
 
-  mAisr.mPostProcess->perform(in, out, pPicture->nBufFd, hnd->data[SUNXI_SHARE_FD]);
+  {
+    std::lock_guard<std::mutex> lock(mAisr.mC2SRLock);
+    if (mAisr.mPostProcess) {
+      if (mAisr.mAISRInfoClose && isTargetApp(mAisr.mThreadName)) {
+        mAisr.mPostProcess->notifyAisrInfoShow();
+        mAisr.mAISRInfoClose = false;
+      }
+      mAisr.mPostProcess->perform(in, out, pPicture->nBufFd, hnd->data[SUNXI_SHARE_FD]);
+    }
+  }
+
+  ScopedTrace trace(ATRACE_TAG, android::base::StringPrintf(
+      "mWorkHandlerCb_SR(@ts=%lld)", (long long)pPicture->nPts).c_str());
 
   if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUTAISR)) {
     int dumpLen = 0;
@@ -2174,7 +2247,7 @@ c2_status_t VdecComponent::fetchC2BuffersProcessAiSr(
         dumpLen = out.width * out.height * 3;
     else
         dumpLen = out.width * out.height * 3 / 2;
-    DUMP_TO_FILE(mOutFile, pData, dumpLen);
+    DUMP_TO_FILE(mSROutFile, pData, dumpLen);
   }
 
   std::unique_ptr<C2Work> work(new C2Work);
@@ -2211,6 +2284,9 @@ c2_status_t VdecComponent::fetchC2BuffersProcessAiSr(
       }
     }
   }
+
+  c2_logv("mWorkHandlerCb_SR");
+  ReturnPicture(mDecoder.pVideoDec, pPicture);
   mWorkHandlerCb(std::move(work));
   mLastSendFrameTime = std::chrono::steady_clock::now();
 
@@ -2896,9 +2972,11 @@ bool VdecComponent::handleWork() {
               && mWidth <= 2048 && mHeight <= 1088 && VideoInfo.nFrameRate <= 30000) {
               createDi();
               mAisr.mSupportAISRFlag = false;//Aisr not work with DI300
+              mAisr.mAISRInfoClose = false;
             } else if (enableAiSrFlag()) {
               c2_loge("use AISR to postprocess");
               mAisr.mSupportAISRFlag = true;
+              property_set(C2SRPROCESS_PROP, "true");
             } else {
               c2_logd("No need to use DI300 and AISR");
             }
@@ -2964,7 +3042,7 @@ bool VdecComponent::handleWork() {
       }
       GENERATE_VDEC_OUTPUT_FILE_NAMES(mWidth, mHeight);
       c2_logd("mOutFile path:%s", mOutFile);
-      if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT) || C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUTAISR)) {
+      if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT)) {
           CREATE_DUMP_FILE(mOutFile);
       }
     }
@@ -2974,8 +3052,29 @@ bool VdecComponent::handleWork() {
       mFirstRound = false;
     }
 
+    if (mDecoder.mHadGetVideoFbmBufInfo
+        && (mDi.di == NULL)
+        && !mAisr.mSupportAISRFlag
+        && (mAisr.mAISRInitFlag == AISRINIT_NOINIT)
+        && enableAiSrFlag()) {
+      c2_loge("use AISR to postprocess");
+      mAisr.mSupportAISRFlag = true;
+      mAisr.mAISRInfoClose = false;
+      property_set(C2SRPROCESS_PROP, "true");
+    } else if (mAisr.mSupportAISRFlag && mAisr.mAISRInitFlag
+        && disableAiSrFlag()) {
+      c2_loge("disable AISR to postprocess");
+      destoryAisr();
+    }
+
+    if (mAisr.mPostProcess && !mAisr.mAISRInfoClose && !isTargetApp(mAisr.mThreadName)) {
+      mAisr.mPostProcess->notifyAisrInfoClose();
+      mAisr.mAISRInfoClose = true;
+    }
+
     int valid_picture_num = ValidPictureNum(mDecoder.pVideoDec, 0);
     c2_status_t ret = C2_CORRUPTED;
+    VideoPicture *pVideoPicture = nullptr;
     if (!mInputMetEos || !mOutEosFlag || valid_picture_num > 1) {
       c2_logv(
           "start this round RequestPicture valid_picture_num = %d empty(%d) "
@@ -2986,37 +3085,49 @@ bool VdecComponent::handleWork() {
       // picture to be done in drainInternal
       if (valid_picture_num > 1) {
         c2_logv("loop inside ValidPictureNum %d", valid_picture_num);
-        VideoPicture *pVideoPicture = RequestPicture(mDecoder.pVideoDec, 0);
-        if (nullptr == pVideoPicture) {
-          c2_loge(
-              "loop fail to RequestPicture while its "
-              "ValidPictureNum is NOT zero.");
-          return true;
-        }
-        c2_logv("RequestPicture pts = %" PRId64 "", pVideoPicture->nPts);
-        if (mFrameRate == 0) {
-          VideoPicture *nextPicture = NextPictureInfo(mDecoder.pVideoDec, 0);
-          if (nextPicture != nullptr) {
-            int pts_diff = nextPicture->nPts - pVideoPicture->nPts;
-            mFrameRate = 1000 * 1000 / pts_diff;
-            c2_logd("mFrameRate = %u", mFrameRate);
-#ifdef CONF_DI_300_SUPPORT
-            if (mFrameRate > 30) {
-              c2_logd("DI300 need the mFrameRate isn't higher than 30fps");
-              destroyDi();
+        // C2SR don't need to RequestPicture utils it fetchGraphic success
+        if (mAisr.mAISRInitFlag != AISRINIT_INITOK) {
+          pVideoPicture = RequestPicture(mDecoder.pVideoDec, 0);
+          if (nullptr == pVideoPicture) {
+            c2_loge(
+                "loop fail to RequestPicture while its "
+                "ValidPictureNum is NOT zero.");
+            return true;
+          }
+          c2_logv("RequestPicture pts = %" PRId64 "", pVideoPicture->nPts);
+          if (mFrameRate == 0) {
+            VideoPicture *nextPicture = NextPictureInfo(mDecoder.pVideoDec, 0);
+            if (nextPicture != nullptr) {
+              int pts_diff = nextPicture->nPts - pVideoPicture->nPts;
+              mFrameRate = 1000 * 1000 / pts_diff;
+              c2_logd("mFrameRate = %u", mFrameRate);
+  #ifdef CONF_DI_300_SUPPORT
+              if (mFrameRate > 30) {
+                c2_logd("DI300 need the mFrameRate isn't higher than 30fps");
+                destroyDi();
+              }
+  #elif defined(CONF_SUPPORT_AISR)
+              // if (mFrameRate > 35) {
+              //   c2_logd("FrameRate higher than 35fps and disable sr demo");
+              //   property_set(C2SRDEMOMODE_DISABLE, "true");
+              // } else {
+              //   property_set(C2SRDEMOMODE_DISABLE, "false");
+              // }
+  #endif
             }
-#endif
           }
         }
         if (C2DebugHelper::isDebugModeEnable(DEBUG_DUMP_OUTPUT)) {
           int dumpLen = 0;
-          if (pVideoPicture->b10BitPicFlag == 1)
-              dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3;
-          else
-              dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3 / 2;
-          DUMP_TO_FILE(
-              mOutFile, pVideoPicture->pData0,
-              dumpLen);
+          if (pVideoPicture != nullptr) {
+            if (pVideoPicture->b10BitPicFlag == 1)
+                dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3;
+            else
+                dumpLen = pVideoPicture->nWidth * pVideoPicture->nHeight * 3 / 2;
+            DUMP_TO_FILE(
+                mOutFile, pVideoPicture->pData0,
+                dumpLen);
+          }
         }
         if (!mDi.mDeinterlaceFlag && !mAisr.mSupportAISRFlag) {
           std::shared_ptr<C2GraphicBlock> nOutBlock = nullptr;
@@ -3062,31 +3173,43 @@ bool VdecComponent::handleWork() {
 #endif
         } else if (mAisr.mSupportAISRFlag) {
           bool ret = false;
-          {
-            VideoPicture *nextPicture = NextPictureInfo(mDecoder.pVideoDec, 0);
-            if (nextPicture != nullptr) {
-              c2_logv("current pts is %" PRId64 " next pts is %" PRId64 "",
-                      pVideoPicture->nPts, nextPicture->nPts);
-              if (pVideoPicture->nPts == nextPicture->nPts) {
-                c2_logw("current pts is equal to nextPicture, do not render.");
-                ReturnPicture(mDecoder.pVideoDec, pVideoPicture);
-                return true;
+
+          if (!mAisr.mAISRInitFlag && !mAisr.mAsyncInit) {
+            mAisr.mAsyncInit = true;
+            // Disable initaisr asynchronouly because no all app support
+            // to switch picture with different size and cause green frames
+            // mAisr.mThreadPool->schedule([&, this] {
+              VideoPicture *nextPicture = NextPictureInfo(mDecoder.pVideoDec, 0);
+              if (!nextPicture) {
+                  c2_logw("nextPicture is nullptr.");
+                  //return;
               }
-            }
+              {
+                std::lock_guard<std::mutex> lock(mAisr.mC2SRLock);
+                if (initAisr(nextPicture)) {
+                  mAisr.mAISRInitFlag = AISRINIT_INITOK;
+                  property_set(C2SRPROCESS_PROP, "true");
+                  property_get("vendor.codec2.top_app", mAisr.mThreadName, "null");
+                  mAisr.mPostProcess->setC2SRAppName(mAisr.mThreadName);
+                } else {
+                  mAisr.mAISRInitFlag = AISRINIT_UNSUPPORT;
+                  mAisr.mAISRInfoClose = false;
+                  property_set(C2SRPROCESS_PROP, "false");
+                }
+              }
+            //});
           }
 
-          if (!mAisr.mAISRInitFlag) {
-            if (initAisr(pVideoPicture))
-              mAisr.mAISRInitFlag = true;
-              property_set(C2SRPROCESS_PROP, "true");
+          if (mAisr.mAISRInitFlag == AISRINIT_INITOK && !pVideoPicture) {
+            ret = processAndCloneSendWithAisr();
+            if (!ret)
+              return false;
+          } else if (pVideoPicture) {
+            // ReturnPicture in case of some app don't support to switch
+            // different size of picture and cause green frames
+            ReturnPicture(mDecoder.pVideoDec, pVideoPicture);
+            c2_logw("AISRIniting and ReturnPicture");
           }
-
-          if (mAisr.mAISRInitFlag)
-            ret = processAndCloneSendWithAisr(pVideoPicture);
-
-          ReturnPicture(mDecoder.pVideoDec, pVideoPicture);
-          if (!ret)
-            return false;
         }
       } else {
         /* After merge the path(257985) from Google, the "sending empty C2Work"
@@ -3130,7 +3253,7 @@ bool VdecComponent::handleWork() {
           drainInternal(C2Component::DRAIN_COMPONENT_WITH_EOS, mPool, nullptr);
     }
 
-    if (!mDi.mDeinterlaceFlag && !mAisr.mSupportAISRFlag) {
+    if (!mDi.mDeinterlaceFlag && mAisr.mAISRInitFlag != AISRINIT_INITOK) {
       c2_status_t ret = ensureDecoderState(mPool);
 
       //If bufferqueue return the value C2_BAD_VALUE, this may indicate that client was lost.
@@ -3180,7 +3303,7 @@ bool VdecComponent::handleDecodingStream() {
       if ( mCodecFormat == VIDEO_CODEC_FORMAT_H264 &&
             mDecoder.mVideoStreamInfo.nWidth >= 3840 &&
             mDecoder.mVideoStreamInfo.nHeight >= 2160 &&
-            isFileAppRunning() &&
+            isTargetApp("com.google.android.apps.nbu.files") &&
             ValidPictureNum(mDecoder.pVideoDec, 0) < 2 &&
             VideoStreamFrameNum(mDecoder.pVideoDec, 0) - ValidPictureNum(mDecoder.pVideoDec, 0) > 5)
       {
@@ -3211,6 +3334,10 @@ bool VdecComponent::handleDecodingStream() {
   if(decodeResult >= 0 && mDecoder.pVideoDec != nullptr)
     ScopedTrace trace(ATRACE_TAG, android::base::StringPrintf(
         "(%s)[validFrame(%u)]", strDecResult[decodeResult], ValidPictureNum(mDecoder.pVideoDec, 0)).c_str());
+
+  // c2_logv("before send empty work decoderesult=%d mSubmitCounts=%zu bDropBframe=%d VideoStreamFrameNum=%d ValidPictureNum=%d",
+  //     decodeResult, mSubmitCounts.load(),
+  //     bDropBframe, VideoStreamFrameNum(mDecoder.pVideoDec, 0), ValidPictureNum(mDecoder.pVideoDec, 0));
 
   /*
    * To solve codec block issue. In this case, decoder had received some invalid bitstreams and consume them without returning
@@ -3265,7 +3392,6 @@ bool VdecComponent::handleDecodingStream() {
           std::lock_guard<std::mutex> decLock(mDecodeThread->mLock);
           if (mDecoder.pVideoDec != nullptr) {
             processRemainPic();
-            reopenVideoEngine();
             destoryAisr();
             reopenVideoEngine();
             destroyDi();
@@ -3274,6 +3400,7 @@ bool VdecComponent::handleDecodingStream() {
         mDecoder.mHadGetVideoFbmBufInfo = false;
         mGetFbmRetryCount = 0;
         mFirstRound = true;
+        mFrameRate = 0;
         mWorkerThread->resumeThread();
         c2_logd("decode thread detect resolution change finish !");
       }
@@ -3291,7 +3418,6 @@ bool VdecComponent::handleDecodingStream() {
       std::lock_guard<std::mutex> decLock(mDecodeThread->mLock);
       if (mDecoder.pVideoDec != nullptr) {
         processRemainPic();
-        reopenVideoEngine();
         destoryAisr();
         reopenVideoEngine();
         destroyDi();
@@ -3300,6 +3426,7 @@ bool VdecComponent::handleDecodingStream() {
     mDecoder.mHadGetVideoFbmBufInfo = false;
     mGetFbmRetryCount = 0;
     mFirstRound = true;
+    mFrameRate = 0;
     mWorkerThread->resumeThread();
     c2_logd("decode thread detect resolution change finish !");
   }
@@ -3312,31 +3439,42 @@ bool VdecComponent::processRemainPic() {
   while (ValidPictureNum(mDecoder.pVideoDec, 0) > 0) {
     c2_logd("loop inside ValidPictureNum %d",
             ValidPictureNum(mDecoder.pVideoDec, 0));
-    VideoPicture *pVideoPicture = RequestPicture(mDecoder.pVideoDec, 0);
-    if (nullptr == pVideoPicture) {
-      c2_loge(
-          "loop fail to RequestPicture while its "
-          "ValidPictureNum is NOT zero.");
-      return true;
-    }
-    c2_logd("RequestPicture pts = %" PRId64 " vwidth %d, vheight %d", pVideoPicture->nPts, pVideoPicture->nWidth, pVideoPicture->nHeight);
 
-    if (!mDi.mDeinterlaceFlag) {
-      std::shared_ptr<C2GraphicBlock> nOutBlock = nullptr;
-      transformVideoPictureToOutBlock(&mDecoder.mHoldingOutBlocks,
-                                      pVideoPicture, &nOutBlock);
-      if (nOutBlock == nullptr) {
-        c2_logw("fail to transformVideoPictureToOutBlock");
+    // C2SR call RequestPicture in processAndCloneSendWithAisr
+    if (mAisr.mAISRInitFlag == AISRINIT_INITOK) {
+      bool ret = processAndCloneSendWithAisr();
+      if (!ret)
+        c2_loge("aisr way in processRemainPic fail");
+      else
+        c2_logd("aisr way in processRemainPic done");
+    } else {
+      VideoPicture *pVideoPicture = RequestPicture(mDecoder.pVideoDec, 0);
+      if (nullptr == pVideoPicture) {
+        c2_loge(
+            "loop fail to RequestPicture while its "
+            "ValidPictureNum is NOT zero.");
         return true;
       }
-      cloneAndSend(nOutBlock, pVideoPicture, 0);
-    } else {
-#ifdef CONF_DI_300_SUPPORT
-      if (mDecoder.mBufferInfo.mProgressiveFlag == 1)
-        processProgressivePictureDi300(&pVideoPicture);
-      else
-        processInterlacedPictureDi300(pVideoPicture);
-#endif
+      c2_logd("RequestPicture pts = %" PRId64 " vwidth %d, vheight %d", pVideoPicture->nPts, pVideoPicture->nWidth, pVideoPicture->nHeight);
+
+      if (!mDi.mDeinterlaceFlag) {
+        std::shared_ptr<C2GraphicBlock> nOutBlock = nullptr;
+        transformVideoPictureToOutBlock(&mDecoder.mHoldingOutBlocks,
+                                        pVideoPicture, &nOutBlock);
+        if (nOutBlock == nullptr) {
+          c2_logw("fail to transformVideoPictureToOutBlock");
+          return true;
+        }
+        cloneAndSend(nOutBlock, pVideoPicture, 0);
+        c2_logd("normal way cloneAndSend done");
+      } else {
+  #ifdef CONF_DI_300_SUPPORT
+        if (mDecoder.mBufferInfo.mProgressiveFlag == 1)
+          processProgressivePictureDi300(&pVideoPicture);
+        else
+          processInterlacedPictureDi300(pVideoPicture);
+  #endif
+      }
     }
   }
 

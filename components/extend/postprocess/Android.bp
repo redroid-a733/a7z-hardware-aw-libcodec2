@@ -16,16 +16,17 @@ soong_config_module_type {
     module_type: "cc_defaults",
     config_namespace: "npu",
     variables: [
-        "c2_support_aisr",
+        "support_aisr",
     ],
     properties: [
         "srcs",
         "shared_libs",
+        "cflags",
     ],
 }
 
 soong_config_string_variable {
-    name: "c2_support_aisr",
+    name: "support_aisr",
     values: [
         "true",
         "false",
@@ -35,9 +36,15 @@ soong_config_string_variable {
 c2aisr_cc_defaults {
     name: "c2_sr_lib_defaults",
     soong_config_variables: {
-        c2_support_aisr: {
+        support_aisr: {
             true: {
-                shared_libs: ["libaisr"],
+                shared_libs: [
+                    "libaisr",
+                    "libroi_helper",
+                    "libpower_aidl_client_ndk",
+                    "libEGL",
+                    "libGLESv2",
+                ],
             },
             false: {
             },
@@ -50,12 +57,13 @@ c2aisr_cc_defaults {
 c2aisr_cc_defaults {
     name: "c2_sr_cc_defaults",
     soong_config_variables: {
-        c2_support_aisr: {
+        support_aisr: {
             true: {
                 srcs: [
                     "postprocess-sr.cpp",
                     "AwsrWrapper.cpp",
                     "G2dWrapper.cpp",
+                    "scaler2D.cpp",
                 ],
             },
             false: {
@@ -83,15 +91,18 @@ cc_library_shared {
     ],
 
     include_dirs: [
+        "hardware/aw/libcodec2/components/include"
     ],
 
     header_libs: [
         "libcedarc_headers",
+	"libui_headers",
     ],
 
     shared_libs: [
         "libcutils",
         "libutils",
         "liblog",
+	"libui",
     ],
 }

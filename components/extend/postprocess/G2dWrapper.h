@@ -22,20 +22,23 @@
 #include <unordered_map>
 #include <utils/RefBase.h>
 #include <postprocess.h>
+#include "scaler2D.hpp"
 
 namespace android {
 
 class G2dWrapper : public ::android::RefBase {
 
   public:
-    G2dWrapper();
+    G2dWrapper(int device = 0);
     int demo(const PostProcess::Input& in, const PostProcess::Output& out, int fd_in, int fd_out);
     int demo2(const PostProcess::Input& in, const PostProcess::Output& out, int fd_in, int fd_out);
     int scaleUv(const PostProcess::Input& in, const PostProcess::Output& out, int fd_in, int fd_out);
 
 private:
     ~G2dWrapper();
+    int mDevice = 0;
     int mG2dFd = -1;
+    Scaler2D *mScaler = nullptr;
 };
 
 } // namespace android

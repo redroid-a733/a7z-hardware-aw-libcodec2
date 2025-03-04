@@ -25,6 +25,7 @@
 #include "G2dWrapper.h"
 
 #include "ThreadPool.h"
+#include <cutils/properties.h>
 
 using namespace sunxi;
 
@@ -53,7 +54,9 @@ public:
     bool capable(const Input& in, Output& out) override;
     int perform(const Input& in, const Output& out, int inputBufFd, int outputBufFd) override;
     void disable() override;
+    void notifyAisrInfoShow() override;
     void notifyAisrInfoClose() override;
+    void setC2SRAppName(char *name) override;
 
 private:
     AwsrPostProcessInfo mCurrentInfo;
@@ -64,8 +67,12 @@ private:
     android::sp<G2dWrapper> mG2dWrapper;
     android::sp<ThreadPool> mThreadPool;
     long mLastNotifyTime = -1;
+    bool mInfoShow = false;
     bool mDemoShow = false;
+    bool mInitDone = false;
     void notifyAisrInfoChanged(AwsrPostProcessInfo *info);
+    std::string mProp;
+    char mThreadName[PROPERTY_VALUE_MAX];
 };
 
 } // namespace android

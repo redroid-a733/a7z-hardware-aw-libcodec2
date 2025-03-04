@@ -80,6 +80,15 @@ const std::string YUV_DUMP_EXT("yuv");
             syscall(SYS_gettid), YUV_DUMP_EXT.c_str());                   \
   }
 
+#define GENERATE_VDEC_SR_OUTPUT_FILE_NAMES(width, height)                 \
+  {                                                                       \
+    GETTIME(&mTimeStart, NULL);                                           \
+    strcpy(mSROutFile, "");                                               \
+    sprintf(mSROutFile, "%s_c2sr_%dx%d_%ld.%ld(%ld_%ld).%s",              \
+            OUTPUT_VDEC_DUMP_PATH.c_str(), width, height,                 \
+            mTimeStart.tv_sec, mTimeStart.tv_usec, syscall(SYS_getpid),   \
+            syscall(SYS_gettid), YUV_DUMP_EXT.c_str());                   \
+  }
 
 #define GENERATE_VENC_FILE_NAMES()                                        \
   {                                                                       \

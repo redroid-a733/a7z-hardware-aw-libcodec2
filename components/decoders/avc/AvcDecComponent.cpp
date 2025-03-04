@@ -100,7 +100,7 @@ class AvcDecComponent::IntfImpl : public HwC2Interface<void>::BaseParams {
     addParameter(
         DefineParam(mParaHelper->mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
             .withDefault(
-                new C2StreamMaxPictureSizeTuning::output(0u, 1920, 1080))
+                new C2StreamMaxPictureSizeTuning::output(0u, 4080, 4080))
             .withFields({
                 C2F(mParaHelper->mSize, width).inRange(320, 4080, 2),
                 C2F(mParaHelper->mSize, height).inRange(480, 4080, 2),

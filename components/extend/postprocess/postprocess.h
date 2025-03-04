@@ -58,8 +58,9 @@ public:
     virtual bool capable(const Input& in, Output& out) = 0;
     virtual int perform(const Input& in, const Output& out, int inputBufFd, int outputBufFd) = 0;
     virtual void disable() = 0;
+    virtual void notifyAisrInfoShow() = 0;
     virtual void notifyAisrInfoClose() = 0;
-    int fetchGBtime;
+    virtual void setC2SRAppName(char *name) = 0;
 };
 
 } // namespace android

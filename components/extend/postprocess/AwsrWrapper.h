@@ -33,6 +33,7 @@ class AwsrWrapper : public ::android::RefBase {
     AwsrWrapper(const AwsrModeInfo &info, int cacheSize = 20);
     void update(int l, int t, int r, int b, int sW, int sH, int dW, int dH);
     void run(int fd_in, unsigned int in_size, int fd_out, unsigned int out_size);
+    bool isSupport(int width, int height);
 
 private:
     ~AwsrWrapper();

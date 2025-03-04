@@ -42,6 +42,7 @@
 #include <include/hardware/graphics-sunxi.h>
 #include "../DI/Deinterlace.h"
 #include "../extend/postprocess/postprocess.h"
+#include "ThreadPool.h"
 
 #define DEFAULT_VE_PIXEL_FORMAT PIXEL_FORMAT_YV12
 #define ENABLE_SCALEDOWN_WHEN_RESOLUTION_MOER_THAN_1080P (0)
@@ -187,6 +188,7 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
   struct timeval mTimeEnd;    // Time at the end of decode()
   char mInFile[200];
   char mOutFile[200];
+  char mSROutFile[200];
 
   std::shared_ptr<C2DebugHelper> mDebug;
   std::shared_ptr<C2Component> mCurrentRuningComp;
@@ -255,12 +257,24 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
 
   } Dicontext;
 
+  enum AISRINIT_STATUS
+  {
+    AISRINIT_UNSUPPORT     = -1,
+    AISRINIT_NOINIT        = 0,
+    AISRINIT_INITOK        = 1,
+  };
+
   typedef struct AISRCONTEXT {
     bool mSupportAISRFlag;
-    bool mAISRInitFlag;
+    bool mAISRInfoClose;
+    bool mAsyncInit;
+    AISRINIT_STATUS mAISRInitFlag;
     PostProcess::Input input;
     PostProcess::Output output;
     std::unique_ptr<PostProcess> mPostProcess;
+    char mThreadName[PROPERTY_VALUE_MAX];
+    android::sp<ThreadPool> mThreadPool;
+    std::mutex mC2SRLock;
   } AisrContext;
 
   std::mutex mHoldingC2BuffersLock;
@@ -376,9 +390,10 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
 
   /* AISR Process */
   bool enableAiSrFlag();
+  bool disableAiSrFlag();
   bool initAisr(VideoPicture *pVideoPicture);
-  bool processAndCloneSendWithAisr(VideoPicture *pVideoPicture);
-  c2_status_t fetchC2BuffersProcessAiSr(VideoPicture *pPicture,
+  bool processAndCloneSendWithAisr();
+  c2_status_t fetchC2BuffersProcessAiSr(
                               PostProcess::Input& in, PostProcess::Output& out);
   void destoryAisr();
 
@@ -472,7 +487,6 @@ class VdecComponent : public std::enable_shared_from_this<VdecComponent> {
 
   std::function<void(std::unique_ptr<C2Work>)> mWorkHandlerCb;
   std::shared_ptr<HwC2Interface<void>::BaseParams> mIntf;
-  int SelectAiSrSize(int *nWAlign, int *nHAlign, int nWidth, int nHeight);
 };
 }  // namespace android
 #endif  // ANDROID_COMPONENTS_INCLUDE_VDECCOMPONENT_H_

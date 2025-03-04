@@ -770,6 +770,8 @@ void VencComponent::init_h264_param(h264_ctx_t *sH264Ctx) {
     sH264Ctx->sH264Param.sQPRange.nMaxqp = 45;
   } else if (mSize->width <= 720 || mSize->height <= 480) {
     sH264Ctx->sH264Param.sQPRange.nMaxqp = 30;
+  } else if (mSize->width * mSize->height <= 1280 * 800) {
+    sH264Ctx->sH264Param.sQPRange.nMaxqp = 30;
   }
 
   sH264Ctx->sH264Smart.img_bin_en = 1;
@@ -818,7 +820,7 @@ void VencComponent::init_h265_param(h265_ctx_t *sH265Ctx) {
     if (mBitrate->value <= 300000) {
       sH265Ctx->sH265Param.sQPRange.nMaxqp = 45;
     } else if (mBitrate->value < 350000) {
-      sH265Ctx->sH265Param.sQPRange.nMaxqp = 15;
+      sH265Ctx->sH265Param.sQPRange.nMaxqp = 14;
     } else if (mBitrate->value <= 500000) {
       sH265Ctx->sH265Param.sQPRange.nMaxqp = 37;
     } else if (mBitrate->value <= 700000) {
@@ -1082,6 +1084,9 @@ c2_status_t VencComponent::initEncoder() {
           break;
         case PROFILE_AVC_MAIN:
           mEncProfile =  VENC_H264ProfileMain;
+          break;
+        case PROFILE_AVC_HIGH:
+          mEncProfile = VENC_H264ProfileHigh;
           break;
         default:
           ALOGD("Unrecognized profile: %x", mProfile_tmp);

@@ -83,6 +83,7 @@ newfstatat: 1
 fstat: 1
 getrlimit: 1
 fstatfs: 1
+eventfd2: 1
 
 @include /system/etc/seccomp_policy/crash_dump.arm.policy
 

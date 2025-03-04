@@ -110,4 +110,12 @@ void AwsrWrapper::run(int fd_in, unsigned int in_size, int fd_out, unsigned int 
     }
 }
 
+bool AwsrWrapper::isSupport(int width, int height) {
+    ALOGV("AwsrWrapper::isSupport(%d, %d) info(%d, %d)\n", width, height, mInfo->srcWidth, mInfo->srcHeight);
+    if (width <= mInfo->srcWidth && height <= mInfo->srcHeight) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace sunxi
