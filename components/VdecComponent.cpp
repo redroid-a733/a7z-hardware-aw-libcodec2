@@ -1526,12 +1526,8 @@ c2_status_t VdecComponent::initDecoder() {
             (mCodecFormat == VIDEO_CODEC_FORMAT_VP9) ? "VP9" :"VP8");
     }
   }
-  if (atoi(propValue_vp9scaledown) == 1 && atoi(propValue_afbc) == 1) {
-    c2_logd("need to enable EmptyWorkSend");
-    mEmptyWorkSend = true;
-  } else {
-    mEmptyWorkSend = false;
-  }
+  // Cause android13 doesn't contain patch 257985, so set true to enable send empty work.
+  mEmptyWorkSend = true;
 
   mDecoder.mVideoStreamInfo.nWidth = width;
   mDecoder.mVideoStreamInfo.nHeight = height;

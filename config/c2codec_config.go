@@ -66,6 +66,10 @@ func globalDefaults(ctx android.BaseContext) ([]string) {
             hwvp9 = true
             p2p4k = true
             di300 = true
+
+        case "earth":
+            hwvp9 = true
+            hwvp9_yv12 = true
         default:
     }
 
@@ -84,9 +88,9 @@ func globalDefaults(ctx android.BaseContext) ([]string) {
 
     fmt.Printf("codec2-config: sdkVersion[%d], hwvp9[%v], hwvp9_yv12[%v], " +
                "hevcenc[%v], di300[%v], p2p4k[%v], afbc[%v], hdrdisable[%v], " +
-               "aisr[%v]\n",
+               "aisr[%v], board[%v]\n",
                 sdkVersion, hwvp9, hwvp9_yv12, hevcenc, di300, p2p4k, afbc,
-                disablehdr, aisr)
+                disablehdr, aisr, board)
     return cppflags
 }
 
